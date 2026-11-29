@@ -39,11 +39,25 @@ from data.s02_make_clips import (  # noqa: E402
 import decord  # noqa: E402
 
 from .audio import DubAudioAdapter
-from .color_harmonization import HarmonizationConfig, harmonize_lower_face, skin_anchor_mask
+from .color_harmonization import (
+    HarmonizationConfig,
+    feather_alpha,
+    harmonize_lower_face,
+    skin_anchor_mask,
+)
 from .runtime import FPS, PROJECT, SR, ZeroLatents, load_models, sample, write_mp4
 
 
 PAPER_OVERLAP = 17
+# MediaPipe FaceMesh landmarks forming an anatomical lower-face contour that
+# passes beneath the nose and curves below the raised cheekbones while covering
+# the full mouth and chin.
+_CONTOUR_LANDMARKS = (
+    2, 97, 203, 206, 212, 210, 169, 150, 149, 176, 148,
+    152,
+    377, 400, 378, 379, 394, 430, 432, 426, 423, 326,
+)
+_COMPOSITE_MASK_MODES = ("box", "contour")
 _NO_FACE_ERROR = (
     "no face landmarks detected in any frame "
     "(the face may be too small, too far, occluded, or off-axis; "
@@ -245,6 +259,94 @@ def _stabilized_lower_face_mask(lm, boxes, feather):
     return mask, alpha
 
 
+def _lower_face_contour_masks(
+    lm,
+    box_for,
+    rect_mask,
+    chin_pad_frac=0.09,
+    dilate_frac=0.045,
+    smooth_sigma=1.0,
+):
+    """Build temporally smoothed per-frame lower-face contour masks in 512x512 crop space.
+
+    The diffusion model still receives the rectangular ``lower_face_mask`` it was
+    trained on; this contour mask restricts color harmonization and paste-back to
+    the mouth, inner nasolabial area, and chin so raised smiling cheekbones stay
+    untouched from the source video. Returns ``None`` if the landmark track does
+    not contain populated full-face contour points (for example synthetic tests).
+    """
+    n = len(lm)
+    valid = np.isfinite(lm).all(axis=(1, 2))
+    if not valid.any():
+        return None
+    rect_bool = np.asarray(rect_mask, dtype=bool)
+    rect_area = int(rect_bool.sum())
+    if rect_area == 0:
+        return None
+
+    # Map key landmarks into 512x512 crop coordinates for each valid frame.
+    key_ids = _CONTOUR_LANDMARKS + (LM_FOREHEAD,)
+    n_pts = len(key_ids)
+    crop_pts = np.full((n, n_pts, 2), np.nan, dtype=np.float64)
+    for t in np.flatnonzero(valid):
+        x0, y0, side = box_for(int(t))
+        if side <= 0:
+            continue
+        crop_pts[t] = (lm[t, key_ids] - np.array([x0, y0], dtype=np.float64)) * (SIZE / side)
+
+    finite_t = np.isfinite(crop_pts).all(axis=(1, 2))
+    if not finite_t.any():
+        return None
+    v_idx = np.flatnonzero(finite_t).astype(np.float64)
+    idx = np.arange(n, dtype=np.float64)
+    for k in range(n_pts):
+        for c in range(2):
+            vals = np.interp(idx, v_idx, crop_pts[finite_t, k, c])
+            crop_pts[:, k, c] = _smooth_1d(vals, sigma=smooth_sigma)
+
+    # Sanity-check that the contour landmarks actually form a non-degenerate face
+    # polygon (not a minimal synthetic track where non-key landmarks collapse to a point).
+    sample_contour = crop_pts[int(v_idx[len(v_idx) // 2]), :-1]
+    span_w = float(np.ptp(sample_contour[:, 0]))
+    span_h = float(np.ptp(sample_contour[:, 1]))
+    if span_w < 16.0 or span_h < 16.0:
+        return None
+
+    chin_pos = _CONTOUR_LANDMARKS.index(LM_CHIN)
+    masks = np.zeros((n, SIZE, SIZE), dtype=bool)
+    for t in range(n):
+        pts = crop_pts[t, :-1].copy()
+        forehead_y = float(crop_pts[t, -1, 1])
+        chin_y = float(pts[chin_pos, 1])
+        fh = max(chin_y - forehead_y, 1.0)
+        for k in range(max(0, chin_pos - 3), min(len(_CONTOUR_LANDMARKS), chin_pos + 4)):
+            w_k = 1.0 - abs(k - chin_pos) / 4.0
+            pts[k, 1] += chin_pad_frac * fh * w_k
+        poly = np.round(pts).astype(np.int32)
+        canvas = np.zeros((SIZE, SIZE), dtype=np.uint8)
+        cv2.fillConvexPoly(canvas, cv2.convexHull(poly), 255)
+        dil_px = max(2, int(round(dilate_frac * fh)))
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * dil_px + 1, 2 * dil_px + 1)
+        )
+        canvas = cv2.dilate(canvas, kernel)
+        masks[t] = (canvas > 127) & rect_bool
+
+    if masks.sum(axis=(1, 2)).max() < max(256, int(0.15 * rect_area)):
+        return None
+    return masks
+
+
+def _has_valid_anchors(mask, config):
+    if not mask.any():
+        return False
+    try:
+        skin_anchor_mask(mask, config)
+    except ValueError:
+        return False
+    return True
+
+
 def windows(n_frames, overlap=PAPER_OVERLAP, require_stride_multiple=False):
     """Return bounded source-reanchored windows, shifting the last to cover the tail."""
     stride = NUM_FRAMES - overlap
@@ -302,6 +404,7 @@ def dub_video(
     log=print,
     sample_fn=None,
     harmonization_config=None,
+    composite_mask="box",
 ):
     """frames: uint8 [T,H,W,3] at 24 fps; audio: 16 kHz mono. Returns dubbed frames, same shape.
     window_box: crop box and mask from each window's own landmarks (as in training) instead of the whole video.
@@ -309,11 +412,17 @@ def dub_video(
     time-stretched (pitch kept) to the training frame rate.
     mode: `clip` makes one 81-frame call; `windowed` uses bounded source-reanchored windows; `auto` selects by length.
     overlap: frames shared by consecutive windows, linearly cross-faded in crop space (static crop box only).
-    harmonize: apply the paper's lower-face color correction before window blending."""
+    harmonize: apply the paper's lower-face color correction before window blending.
+    composite_mask: `box` uses the rectangular generation mask (paper default); `contour` keeps the rectangular mask
+    for the diffusion model but composites and harmonizes within a per-frame anatomical lower-face contour."""
     pipe, whisper, adapter, zero_latents = models
     n, H, W = len(frames), *frames.shape[1:3]
     if mode not in {"auto", "clip", "windowed"}:
         raise ValueError(f"unknown inference mode: {mode}")
+    if composite_mask not in _COMPOSITE_MASK_MODES:
+        raise ValueError(
+            f"unknown composite_mask: {composite_mask!r}; expected one of {_COMPOSITE_MASK_MODES}"
+        )
     mode = "clip" if mode == "auto" and n == NUM_FRAMES else (
         "windowed" if mode == "auto" else mode)
     if mode == "clip" and n != NUM_FRAMES:
@@ -394,10 +503,23 @@ def dub_video(
     else:
         box, mask, alpha = region(lm)
     box_for = (lambda idx: frame_boxes[idx]) if frame_boxes is not None else (lambda idx: box)
+    contour_masks = None
+    if not window_box and composite_mask == "contour":
+        contour_masks = _lower_face_contour_masks(lm, box_for, mask > 127)
+        if contour_masks is None:
+            log("contour composite mask unavailable for landmark track; falling back to box mask")
     effective_harmonize = harmonize
     if not window_box and effective_harmonize:
         try:
-            skin_anchor_mask(mask > 127, harmonization_config or HarmonizationConfig())
+            check_cfg = harmonization_config or HarmonizationConfig()
+            if contour_masks is not None:
+                if not any(
+                    _has_valid_anchors(contour_masks[t], check_cfg)
+                    for t in np.flatnonzero(paste_frame)
+                ):
+                    raise ValueError("editable mask has too few skin anchors")
+            else:
+                skin_anchor_mask(mask > 127, check_cfg)
         except ValueError as exc:
             log(f"color harmonization skipped: {exc} (falling back to feathered blending)")
             effective_harmonize = False
@@ -413,6 +535,7 @@ def dub_video(
         window_seed = seed + window_index
         color_report = None
         window_harmonized = False
+        window_contours = None
         if window_box and not window_has_face:
             written = max(written, start + NUM_FRAMES)
         else:
@@ -422,9 +545,15 @@ def dub_video(
                     crop(f, box) for f in frames_p[start:start + NUM_FRAMES]
                 ])
                 ref_box = box
+                if composite_mask == "contour":
+                    window_contours = _lower_face_contour_masks(
+                        lm[start:start + NUM_FRAMES], lambda _: box, mask > 127
+                    )
             else:
                 crops = source_crops[start:start + NUM_FRAMES]
                 ref_box = box_for(ref_idx)
+                if contour_masks is not None:
+                    window_contours = contour_masks[start:start + NUM_FRAMES]
             if window_has_face:
                 clip = {"frames": crops, "mask": mask > 127, "ref": crop(frames_p[ref_idx], ref_box), "prompt": prompt}
                 sample_start = round(start / t_fps * SR)
@@ -436,7 +565,11 @@ def dub_video(
                     steps=steps, audio_cfg=audio_cfg, seed=window_seed, fps=t_fps)
                 if effective_harmonize:
                     try:
-                        if harmonization_config is None:
+                        if window_contours is not None:
+                            gen, color_report = harmonize_lower_face(
+                                gen, crops, window_contours, config=harmonization_config
+                            )
+                        elif harmonization_config is None:
                             gen, color_report = harmonize_lower_face(gen, crops, mask > 127)
                         else:
                             gen, color_report = harmonize_lower_face(
@@ -456,8 +589,17 @@ def dub_video(
                 paste_alpha = (mask > 127).astype(np.float32) if window_harmonized else alpha
                 for i, g in enumerate(gen):
                     if paste_frame[start + i]:
+                        frame_alpha = (
+                            window_contours[i].astype(np.float32)
+                            if (window_contours is not None and window_harmonized)
+                            else (
+                                feather_alpha(window_contours[i], float(feather)).astype(np.float32)
+                                if window_contours is not None
+                                else paste_alpha
+                            )
+                        )
                         out[start + i] = paste_back(
-                            frames_p[start + i], g, box, paste_alpha)
+                            frames_p[start + i], g, box, frame_alpha)
                 written = max(written, start + len(gen))
             else:
                 end = start + len(gen)
@@ -487,8 +629,17 @@ def dub_video(
         paste_alpha = (mask > 127).astype(np.float32) if effective_harmonize else alpha
         for index, generated in enumerate(crop_output):
             if paste_frame[index]:
+                frame_alpha = (
+                    contour_masks[index].astype(np.float32)
+                    if (contour_masks is not None and effective_harmonize)
+                    else (
+                        feather_alpha(contour_masks[index], float(feather)).astype(np.float32)
+                        if contour_masks is not None
+                        else paste_alpha
+                    )
+                )
                 out[index] = paste_back(
-                    frames_p[index], generated, box_for(index), paste_alpha)
+                    frames_p[index], generated, box_for(index), frame_alpha)
     return out[:, pad:pad + H, pad:pad + W]
 
 
@@ -631,12 +782,17 @@ def dub_video_stream(
     log=print,
     sample_fn=None,
     harmonization_config=None,
+    composite_mask="box",
 ):
     """Bounded-RAM streaming equivalent of ``dub_video`` for long videos."""
     pipe, whisper, adapter, zero_latents = models
     n, H, W = frame_source.num_frames, frame_source.height, frame_source.width
     if mode not in {"auto", "clip", "windowed"}:
         raise ValueError(f"unknown inference mode: {mode}")
+    if composite_mask not in _COMPOSITE_MASK_MODES:
+        raise ValueError(
+            f"unknown composite_mask: {composite_mask!r}; expected one of {_COMPOSITE_MASK_MODES}"
+        )
     mode = "clip" if mode == "auto" and n == NUM_FRAMES else (
         "windowed" if mode == "auto" else mode)
     if mode == "clip" and n != NUM_FRAMES:
@@ -711,6 +867,7 @@ def dub_video_stream(
 
     effective_harmonize = harmonize
     frame_boxes = None
+    contour_masks = None
     if not window_box:
         if use_stabilized:
             frame_boxes = _stabilized_crop_boxes(lm, H + 2 * pad, W + 2 * pad)
@@ -721,9 +878,21 @@ def dub_video_stream(
             box, mask, alpha = region(lm)
         box_for = (lambda idx: frame_boxes[idx]) if frame_boxes is not None else (lambda idx: box)
         ref_crop = crop(ref_padded, box_for(ref_idx))
+        if composite_mask == "contour":
+            contour_masks = _lower_face_contour_masks(lm, box_for, mask > 127)
+            if contour_masks is None:
+                log("contour composite mask unavailable for landmark track; falling back to box mask")
         if effective_harmonize:
             try:
-                skin_anchor_mask(mask > 127, harmonization_config or HarmonizationConfig())
+                check_cfg = harmonization_config or HarmonizationConfig()
+                if contour_masks is not None:
+                    if not any(
+                        _has_valid_anchors(contour_masks[t], check_cfg)
+                        for t in np.flatnonzero(paste_frame)
+                    ):
+                        raise ValueError("editable mask has too few skin anchors")
+                else:
+                    skin_anchor_mask(mask > 127, check_cfg)
             except ValueError as exc:
                 log(f"color harmonization skipped: {exc} (falling back to feathered blending)")
                 effective_harmonize = False
@@ -758,6 +927,7 @@ def dub_video_stream(
         window_seed = seed + window_index
         color_report = None
         window_harmonized = False
+        window_contours = None
         if window_box and not window_has_face:
             for offset in range(NUM_FRAMES):
                 buf_offset = start - buf_start + offset
@@ -769,11 +939,17 @@ def dub_video_stream(
                 box, mask, alpha = region(lm[start:end])
                 ref_crop = crop(ref_padded, box)
                 crops = np.stack([crop(f, box) for f in window_frames])
+                if composite_mask == "contour":
+                    window_contours = _lower_face_contour_masks(
+                        lm[start:end], lambda _: box, mask > 127
+                    )
             else:
                 crops = np.stack([
                     crop(f, box_for(start + offset))
                     for offset, f in enumerate(window_frames)
                 ])
+                if contour_masks is not None:
+                    window_contours = contour_masks[start:end]
             if window_has_face:
                 clip = {
                     "frames": crops,
@@ -790,7 +966,11 @@ def dub_video_stream(
                     steps=steps, audio_cfg=audio_cfg, seed=window_seed, fps=t_fps)
                 if effective_harmonize:
                     try:
-                        if harmonization_config is None:
+                        if window_contours is not None:
+                            gen, color_report = harmonize_lower_face(
+                                gen, crops, window_contours, config=harmonization_config
+                            )
+                        elif harmonization_config is None:
                             gen, color_report = harmonize_lower_face(gen, crops, mask > 127)
                         else:
                             gen, color_report = harmonize_lower_face(
@@ -811,11 +991,19 @@ def dub_video_stream(
                 paste_alpha = (mask > 127).astype(np.float32) if window_harmonized else alpha
                 for offset, g in enumerate(gen):
                     buf_offset = start - buf_start + offset
-                    pasted = (
-                        paste_back(src_buf[buf_offset], g, box, paste_alpha)
-                        if paste_frame[start + offset]
-                        else src_buf[buf_offset]
-                    )
+                    if paste_frame[start + offset]:
+                        frame_alpha = (
+                            window_contours[offset].astype(np.float32)
+                            if (window_contours is not None and window_harmonized)
+                            else (
+                                feather_alpha(window_contours[offset], float(feather)).astype(np.float32)
+                                if window_contours is not None
+                                else paste_alpha
+                            )
+                        )
+                        pasted = paste_back(src_buf[buf_offset], g, box, frame_alpha)
+                    else:
+                        pasted = src_buf[buf_offset]
                     if buf_offset < len(pasted_buf):
                         pasted_buf[buf_offset] = pasted
                     else:
@@ -854,11 +1042,21 @@ def dub_video_stream(
         if count > 0:
             out_chunk = np.empty((count, H, W, 3), dtype=np.uint8)
             for offset in range(count):
+                frame_idx = buf_start + offset
                 if window_box:
                     pasted = pasted_buf[offset]
-                elif paste_frame[buf_start + offset]:
+                elif paste_frame[frame_idx]:
+                    frame_alpha = (
+                        contour_masks[frame_idx].astype(np.float32)
+                        if (contour_masks is not None and effective_harmonize)
+                        else (
+                            feather_alpha(contour_masks[frame_idx], float(feather)).astype(np.float32)
+                            if contour_masks is not None
+                            else paste_alpha
+                        )
+                    )
                     pasted = paste_back(
-                        src_buf[offset], crop_buf[offset], box_for(buf_start + offset), paste_alpha
+                        src_buf[offset], crop_buf[offset], box_for(frame_idx), frame_alpha
                     )
                 else:
                     pasted = src_buf[offset]

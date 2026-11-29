@@ -839,6 +839,268 @@ class StreamingInferenceEquivalenceTests(unittest.TestCase):
         # Mask height in 512x512 crop space must stay tight (~0.6 * 512/1.8 ≈ 170 px), never bloated
         self.assertLess(int(ys.max() - ys.min()), 210)
 
+    @staticmethod
+    def _anatomical_landmarks(num_frames, height, width, face_size):
+        """Synthetic 468-point track with realistic lower-face contour geometry."""
+        lm, nfaces = StreamingInferenceEquivalenceTests._synthetic_landmarks(
+            num_frames, height, width, face_size
+        )
+        cx, cy = width / 2.0, height / 2.0
+        half = face_size / 2.0
+        # Populate inner-cheek + mouth + lower-jaw contour points inside the face.
+        # Upper edge sits below nose_bottom, narrowing well inside cheek_R/cheek_L.
+        contour_offsets = {
+            2: (0.0, -0.08),
+            97: (-0.16, -0.05),
+            326: (0.16, -0.05),
+            203: (-0.28, 0.04),
+            423: (0.28, 0.04),
+            206: (-0.36, 0.16),
+            426: (0.36, 0.16),
+            212: (-0.42, 0.34),
+            432: (0.42, 0.34),
+            210: (-0.40, 0.54),
+            430: (0.40, 0.54),
+            169: (-0.36, 0.68),
+            394: (0.36, 0.68),
+            150: (-0.30, 0.78),
+            379: (0.30, 0.78),
+            149: (-0.22, 0.88),
+            378: (0.22, 0.88),
+            176: (-0.14, 0.94),
+            400: (0.14, 0.94),
+            148: (-0.07, 0.98),
+            377: (0.07, 0.98),
+            152: (0.0, 1.00),
+        }
+        for t in range(num_frames):
+            # Add a subtle horizontal sway so per-frame tracking is exercised
+            dx = 4.0 * np.sin(2.0 * np.pi * t / max(num_frames, 1))
+            lm[t, :, 0] += dx
+            for idx, (ox, oy) in contour_offsets.items():
+                lm[t, idx, 0] = cx + dx + ox * half
+                lm[t, idx, 1] = cy + oy * half
+        return lm, nfaces
+
+    def test_per_frame_contour_harmonization_preserves_outer_pixels_and_handles_empty_frame(self):
+        rng = np.random.default_rng(99)
+        T, H, W = 7, 256, 256
+        source = rng.integers(80, 180, size=(T, H, W, 3), dtype=np.uint8)
+        generated = np.clip(source.astype(np.int16) + np.array([14, -8, 10]), 0, 255).astype(np.uint8)
+        masks = np.zeros((T, H, W), dtype=bool)
+        yy, xx = np.ogrid[:H, :W]
+        for t in range(T):
+            if t == 3:
+                continue  # empty mask frame must pass through source cleanly
+            cx = 128 + (t - 3) * 2
+            masks[t] = ((xx - cx) / 55.0) ** 2 + ((yy - 140) / 60.0) ** 2 <= 1.0
+
+        out, report = harmonize_lower_face(
+            generated,
+            source,
+            masks,
+            config=HarmonizationConfig(feather_px=20.0, luminance_field_strength=0.65),
+        )
+        self.assertEqual(out.shape, source.shape)
+        self.assertAlmostEqual(report["feather_px"], 20.0)
+        self.assertAlmostEqual(report["luminance_field_strength"], 0.65)
+        # Empty frame and all pixels outside each frame's contour mask remain exact source pixels.
+        self.assertTrue(np.array_equal(out[3], source[3]))
+        for t in range(T):
+            self.assertTrue(np.array_equal(out[t][~masks[t]], source[t][~masks[t]]))
+
+    def test_contour_composite_mask_keeps_model_input_rectangular_and_matches_streaming(self):
+        rng = np.random.default_rng(2026)
+        num_frames, H, W = 145, 320, 320
+        frames = rng.integers(60, 190, size=(num_frames, H, W, 3), dtype=np.uint8)
+        audio = np.zeros(int(num_frames / 24.0 * 16000), dtype=np.float32)
+        lm, nfaces = self._anatomical_landmarks(num_frames, H, W, face_size=160.0)
+        models = (None, None, None, None)
+
+        seen_model_masks = []
+
+        def recording_sampler(pipe, whisper, adapter, zero_latents, clip, window_audio,
+                              steps=2, audio_cfg=1.0, seed=0, fps=24):
+            m = clip["mask"].copy()
+            seen_model_masks.append(m)
+            # Apply a skin tint across the whole rectangular mask PLUS a distinct mouth-opening
+            # luminance change at the center so harmonization cancels the skin tint while keeping
+            # the mouth edit intact.
+            gen = clip["frames"].copy()
+            gen[:, m] = np.clip(gen[:, m].astype(np.int16) + 35, 0, 255).astype(np.uint8)
+            ys, xs = np.nonzero(m)
+            mouth_cy = int(ys.min() + 0.30 * (ys.max() - ys.min()))
+            cx = int(np.mean(xs))
+            gen[:, max(0, mouth_cy - 32):mouth_cy + 32, max(0, cx - 40):cx + 40] = 15
+            return gen
+
+        for harmonize in (True, False):
+            seen_model_masks.clear()
+            with mock.patch.object(
+                inference, "detect_landmarks", return_value=(lm.copy(), nfaces.copy())
+            ), mock.patch.object(
+                inference, "detect_landmarks_iter", return_value=(lm.copy(), nfaces.copy())
+            ):
+                out_mem = inference.dub_video(
+                    models,
+                    frames,
+                    audio,
+                    steps=2,
+                    feather=22,
+                    seed=11,
+                    overlap=17,
+                    harmonize=harmonize,
+                    log=lambda *_: None,
+                    sample_fn=recording_sampler,
+                    harmonization_config=HarmonizationConfig(
+                        feather_px=22.0, luminance_field_strength=0.65
+                    ),
+                    composite_mask="contour",
+                )
+                writer = _MemoryWriter()
+                written = inference.dub_video_stream(
+                    models,
+                    _DummyFrameSource(frames, chunk_size=37),
+                    audio,
+                    writer,
+                    steps=2,
+                    feather=22,
+                    seed=11,
+                    overlap=17,
+                    harmonize=harmonize,
+                    log=lambda *_: None,
+                    sample_fn=recording_sampler,
+                    harmonization_config=HarmonizationConfig(
+                        feather_px=22.0, luminance_field_strength=0.65
+                    ),
+                    composite_mask="contour",
+                )
+            self.assertEqual(written, num_frames)
+            self.assertTrue(np.array_equal(out_mem, writer.result()))
+            # Model input mask must remain a pure filled rectangle (in-distribution for VACE).
+            self.assertTrue(len(seen_model_masks) > 0)
+            for m in seen_model_masks:
+                ys, xs = np.nonzero(m)
+                expected_rect = np.zeros_like(m)
+                expected_rect[ys.min():ys.max() + 1, xs.min():xs.max() + 1] = True
+                self.assertTrue(np.array_equal(m, expected_rect))
+
+            # Upper-cheek corners of the rectangle (near cheek_R / cheek_L at nose_bottom)
+            # must remain untouched exact source pixels in contour mode!
+            t_mid = num_frames // 2
+            cheek_r_x = int(round(lm[t_mid, 234, 0])) + 2
+            cheek_l_x = int(round(lm[t_mid, 454, 0])) - 2
+            nose_y = int(round(lm[t_mid, 2, 1])) + 2
+            self.assertTrue(np.array_equal(out_mem[t_mid, nose_y, cheek_r_x], frames[t_mid, nose_y, cheek_r_x]))
+            self.assertTrue(np.array_equal(out_mem[t_mid, nose_y, cheek_l_x], frames[t_mid, nose_y, cheek_l_x]))
+            # Meanwhile the central mouth area must have been edited!
+            mouth_y = int(round((lm[t_mid, 13, 1] + lm[t_mid, 14, 1]) / 2.0))
+            mouth_x = int(round((lm[t_mid, 234, 0] + lm[t_mid, 454, 0]) / 2.0))
+            self.assertGreater(
+                float(np.abs(out_mem[t_mid, mouth_y, mouth_x].astype(np.float32)
+                             - frames[t_mid, mouth_y, mouth_x].astype(np.float32)).mean()),
+                5.0,
+            )
+
+    def test_contour_composite_mask_falls_back_cleanly_on_minimal_synthetic_landmarks(self):
+        rng = np.random.default_rng(7)
+        num_frames = 81
+        frames = rng.integers(50, 200, size=(num_frames, 320, 320, 3), dtype=np.uint8)
+        audio = np.zeros(int(num_frames / 24.0 * 16000), dtype=np.float32)
+        lm, nfaces = self._synthetic_landmarks(num_frames, 320, 320, 160.0)
+        logs = []
+        with mock.patch.object(
+            inference, "detect_landmarks", return_value=(lm.copy(), nfaces.copy())
+        ):
+            out = inference.dub_video(
+                (None, None, None, None),
+                frames,
+                audio,
+                steps=2,
+                seed=0,
+                harmonize=True,
+                log=logs.append,
+                sample_fn=self._fake_sampler,
+                composite_mask="contour",
+            )
+        self.assertEqual(out.shape, frames.shape)
+        self.assertTrue(any("falling back to box mask" in msg for msg in logs))
+
+    def test_infer_file_wires_feather_luminance_and_composite_mask(self):
+        from scripts import infer as infer_cli
+
+        infer_cli.import_runtime()
+        captured = {}
+
+        class _FakeBatch:
+            def __init__(self, arr):
+                self._arr = arr
+
+            def asnumpy(self):
+                return self._arr
+
+        class _FakeReader:
+            def __init__(self, *_args, **_kwargs):
+                self._frames = np.zeros((81, 64, 64, 3), dtype=np.uint8)
+
+            def get_avg_fps(self):
+                return 24.0
+
+            def __len__(self):
+                return len(self._frames)
+
+            def __getitem__(self, item):
+                return _FakeBatch(self._frames[item])
+
+        def fake_dub_video(_models, frames, _audio, **kwargs):
+            captured.clear()
+            captured.update(kwargs)
+            return frames
+
+        runtime = {"models": (None, None, None, None), "steps": 2, "audio_cfg": 1.0, "sample_fn": None}
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.object(
+            infer_cli.decord, "VideoReader", _FakeReader
+        ), mock.patch.object(
+            infer_cli.librosa, "load", return_value=(np.zeros(16000 * 4, dtype=np.float32), 16000)
+        ), mock.patch.object(
+            infer_cli, "dub_video", side_effect=fake_dub_video
+        ), mock.patch.object(
+            infer_cli, "write_mp4"
+        ):
+            out_path = Path(tmpdir) / "out.mp4"
+            # 1. Default call leaves harmonization_config=None and composite_mask="box"
+            infer_cli.infer_file(runtime, "in.mp4", "in.wav", out_path)
+            self.assertIsNone(captured["harmonization_config"])
+            self.assertEqual(captured["feather"], 15)
+            self.assertEqual(captured["composite_mask"], "box")
+
+            # 2. Explicit feather + luminance_field_strength + composite_mask="contour"
+            infer_cli.infer_file(
+                runtime,
+                "in.mp4",
+                "in.wav",
+                out_path,
+                feather=24,
+                chroma_field_strength=0.45,
+                luminance_field_strength=0.65,
+                composite_mask="contour",
+            )
+            cfg = captured["harmonization_config"]
+            self.assertIsNotNone(cfg)
+            self.assertAlmostEqual(cfg.feather_px, 24.0)
+            self.assertAlmostEqual(cfg.chroma_field_strength, 0.45)
+            self.assertAlmostEqual(cfg.luminance_field_strength, 0.65)
+            self.assertEqual(captured["feather"], 24)
+            self.assertEqual(captured["composite_mask"], "contour")
+
+            # 3. Validation errors
+            with self.assertRaises(ValueError):
+                infer_cli.infer_file(runtime, "in.mp4", "in.wav", out_path, luminance_field_strength=1.5)
+            with self.assertRaises(ValueError):
+                infer_cli.infer_file(runtime, "in.mp4", "in.wav", out_path, composite_mask="invalid")
+            with self.assertRaises(ValueError):
+                infer_cli.infer_file(runtime, "in.mp4", "in.wav", out_path, feather=0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -193,9 +193,16 @@ selected). Audio is resampled to 16 kHz. The output keeps the source
 frame rate and resolution, and long videos (>162 frames) stream sequentially
 through FFmpeg instead of buffering the full video in RAM. The reported Long-20 setting uses 25 FPS inputs;
 other frame rates retain their native frame timing and are not the exact
-Long-20 benchmark protocol. Color harmonization is enabled by default and can
-be tuned with `--chroma-field-strength` (0.0–1.0, default 0.90) or disabled for
-ablation with `--no-color-harmonization`. If the opening or closing frames show
+Long-20 benchmark protocol. Color harmonization is enabled by default and can be tuned with
+`--chroma-field-strength` (0.0–1.0, default 0.90),
+`--luminance-field-strength` (0.0–1.0, default 0.35), and `--feather` (in
+512×512 crop pixels, default 18 harmonized / 15 unharmonized), or disabled for
+ablation with `--no-color-harmonization`. On smiling or high-contrast cheek
+footage where a rectangular paste-back seam is visible across the cheeks,
+`--composite-mask contour` keeps the model's rectangular generation mask intact
+while harmonizing and compositing strictly within a per-frame lower-face
+contour (try `--composite-mask contour --feather 22 --luminance-field-strength
+0.65`). If the opening or closing frames show
 a brief transition blur, `--lead-in-seconds` and `--lead-out-seconds` (e.g.
 `0.5`) prepend/append silence with held edge frames during inference and trim
 them back out so the final video keeps the original length and audio sync.

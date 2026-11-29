@@ -217,18 +217,34 @@ def load_inference_runtime(model, weight_root, device="cuda", revision=None,
 
 
 def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
-               feather=15, harmonize=True, chroma_field_strength=None,
+               feather=None, harmonize=True, chroma_field_strength=None,
+               luminance_field_strength=None, composite_mask="box",
                lead_in_seconds=0.0, lead_out_seconds=0.0):
     """Run one media pair with an already loaded inference runtime."""
     video = str(video)
     audio = str(audio)
     output = Path(output)
-    harmonization_config = None
+    if composite_mask not in {"box", "contour"}:
+        raise ValueError(f"composite_mask must be 'box' or 'contour'; got {composite_mask!r}")
+    effective_feather = 15 if feather is None else int(feather)
+    if effective_feather < 1:
+        raise ValueError(f"feather must be >= 1; got {feather}")
+    harm_kwargs = {}
+    if feather is not None:
+        harm_kwargs["feather_px"] = float(effective_feather)
     if chroma_field_strength is not None:
         strength = float(chroma_field_strength)
         if not 0.0 <= strength <= 1.0:
             raise ValueError(f"chroma_field_strength must be in [0, 1]; got {strength}")
-        harmonization_config = HarmonizationConfig(chroma_field_strength=strength)
+        harm_kwargs["chroma_field_strength"] = strength
+    if luminance_field_strength is not None:
+        lum_strength = float(luminance_field_strength)
+        if not 0.0 <= lum_strength <= 1.0:
+            raise ValueError(
+                f"luminance_field_strength must be in [0, 1]; got {lum_strength}"
+            )
+        harm_kwargs["luminance_field_strength"] = lum_strength
+    harmonization_config = HarmonizationConfig(**harm_kwargs) if harm_kwargs else None
     reader = decord.VideoReader(video, num_threads=2)
     fps = float(reader.get_avg_fps())
     num_frames = len(reader)
@@ -268,10 +284,11 @@ def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
             )
         generated = dub_video(
             runtime["models"], frames, infer_waveform,
-            steps=runtime["steps"], audio_cfg=audio_cfg, feather=feather, seed=seed,
+            steps=runtime["steps"], audio_cfg=audio_cfg, feather=effective_feather, seed=seed,
             fps=fps, overlap=overlap, mode=mode, harmonize=harmonize,
             sample_fn=runtime["sample_fn"],
             harmonization_config=harmonization_config,
+            composite_mask=composite_mask,
         )
         if has_padding:
             generated = generated[lead_in_frames:lead_in_frames + num_frames]
@@ -305,7 +322,7 @@ def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
                 target_writer,
                 steps=runtime["steps"],
                 audio_cfg=audio_cfg,
-                feather=feather,
+                feather=effective_feather,
                 seed=seed,
                 fps=fps,
                 overlap=overlap,
@@ -313,6 +330,7 @@ def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
                 harmonize=harmonize,
                 sample_fn=runtime["sample_fn"],
                 harmonization_config=harmonization_config,
+                composite_mask=composite_mask,
             )
             if has_padding and target_writer.written != num_frames:
                 raise RuntimeError(
@@ -349,12 +367,21 @@ def main():
         "--chroma-field-strength", type=float, default=None,
         help="spatial chroma strength for color harmonization in [0, 1] (default: 0.90)")
     parser.add_argument(
+        "--luminance-field-strength", type=float, default=None,
+        help="spatial luminance strength for color harmonization in [0, 1] (default: 0.35; try 0.60-0.75 on bright/smiling cheeks)")
+    parser.add_argument(
+        "--composite-mask", choices=("box", "contour"), default="box",
+        help="compositing/harmonization mask shape: 'box' uses the rectangular generation mask (paper default); "
+             "'contour' keeps the rectangular mask for the model but composites within a per-frame lower-face contour to preserve cheeks")
+    parser.add_argument(
         "--lead-in-seconds", type=float, default=0.0,
         help="silence + held-first-frame padding prepended before dubbing and trimmed from the output (seconds)")
     parser.add_argument(
         "--lead-out-seconds", type=float, default=0.0,
         help="silence + held-last-frame padding appended before dubbing and trimmed from the output (seconds)")
-    parser.add_argument("--feather", type=int, default=15)
+    parser.add_argument(
+        "--feather", type=int, default=None,
+        help="compositing feather width in 512x512 crop pixels (applies to both color harmonization and --no-color-harmonization; defaults: 18 harmonized, 15 unharmonized)")
     parser.add_argument("--sft-steps", type=int,
                         help="Override SFT sampling steps; default from config")
     parser.add_argument("--sft-audio-cfg", type=float,
@@ -379,6 +406,8 @@ def main():
         feather=args.feather,
         harmonize=not args.no_color_harmonization,
         chroma_field_strength=args.chroma_field_strength,
+        luminance_field_strength=args.luminance_field_strength,
+        composite_mask=args.composite_mask,
         lead_in_seconds=args.lead_in_seconds,
         lead_out_seconds=args.lead_out_seconds,
     )
