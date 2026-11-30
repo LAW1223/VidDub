@@ -43,6 +43,7 @@ from .color_harmonization import (
     HarmonizationConfig,
     feather_alpha,
     harmonize_lower_face,
+    restore_skin_detail,
     skin_anchor_mask,
 )
 from .runtime import FPS, PROJECT, SR, ZeroLatents, load_models, sample, write_mp4
@@ -57,7 +58,19 @@ _CONTOUR_LANDMARKS = (
     152,
     377, 400, 378, 379, 394, 430, 432, 426, 423, 326,
 )
-_COMPOSITE_MASK_MODES = ("box", "contour")
+# Tighter mouth-focused teardrop contour that hugs inside the nasolabial smile
+# folds while wrapping the chin arc cleanly so smiling cheeks, skin pores, and
+# the outer jawline stay straight from the source video.
+_TIGHT_CONTOUR_LANDMARKS = (
+    164, 167, 92, 186, 57, 43, 194, 149, 176, 148,
+    152,
+    377, 400, 378, 418, 273, 287, 410, 322, 393,
+)
+_OUTER_LIP_LANDMARKS = (
+    61, 146, 91, 181, 84, 17, 314, 405, 321, 375,
+    291, 409, 270, 269, 267, 0, 37, 39, 40, 185,
+)
+_COMPOSITE_MASK_MODES = ("box", "contour", "tight")
 _NO_FACE_ERROR = (
     "no face landmarks detected in any frame "
     "(the face may be too small, too far, occluded, or off-axis; "
@@ -263,18 +276,31 @@ def _lower_face_contour_masks(
     lm,
     box_for,
     rect_mask,
+    variant="contour",
     chin_pad_frac=0.09,
-    dilate_frac=0.045,
+    dilate_frac=None,
     smooth_sigma=1.0,
 ):
     """Build temporally smoothed per-frame lower-face contour masks in 512x512 crop space.
 
     The diffusion model still receives the rectangular ``lower_face_mask`` it was
     trained on; this contour mask restricts color harmonization and paste-back to
-    the mouth, inner nasolabial area, and chin so raised smiling cheekbones stay
-    untouched from the source video. Returns ``None`` if the landmark track does
-    not contain populated full-face contour points (for example synthetic tests).
+    the mouth and chin so raised smiling cheeks stay untouched from the source
+    video. ``variant="tight"`` hugs inside the nasolabial smile folds while
+    wrapping the chin arc. Returns ``None`` if the landmark track does not
+    contain populated full-face contour points (for example synthetic tests).
     """
+    if variant == "contour":
+        ring_ids = _CONTOUR_LANDMARKS
+        if dilate_frac is None:
+            dilate_frac = 0.045
+    elif variant == "tight":
+        ring_ids = _TIGHT_CONTOUR_LANDMARKS
+        if dilate_frac is None:
+            dilate_frac = 0.038
+    else:
+        raise ValueError(f"unknown contour variant: {variant!r}")
+
     n = len(lm)
     valid = np.isfinite(lm).all(axis=(1, 2))
     if not valid.any():
@@ -285,7 +311,7 @@ def _lower_face_contour_masks(
         return None
 
     # Map key landmarks into 512x512 crop coordinates for each valid frame.
-    key_ids = _CONTOUR_LANDMARKS + (LM_FOREHEAD,)
+    key_ids = ring_ids + (LM_FOREHEAD,)
     n_pts = len(key_ids)
     crop_pts = np.full((n, n_pts, 2), np.nan, dtype=np.float64)
     for t in np.flatnonzero(valid):
@@ -312,14 +338,14 @@ def _lower_face_contour_masks(
     if span_w < 16.0 or span_h < 16.0:
         return None
 
-    chin_pos = _CONTOUR_LANDMARKS.index(LM_CHIN)
+    chin_pos = ring_ids.index(LM_CHIN)
     masks = np.zeros((n, SIZE, SIZE), dtype=bool)
     for t in range(n):
         pts = crop_pts[t, :-1].copy()
         forehead_y = float(crop_pts[t, -1, 1])
         chin_y = float(pts[chin_pos, 1])
         fh = max(chin_y - forehead_y, 1.0)
-        for k in range(max(0, chin_pos - 3), min(len(_CONTOUR_LANDMARKS), chin_pos + 4)):
+        for k in range(max(0, chin_pos - 3), min(len(ring_ids), chin_pos + 4)):
             w_k = 1.0 - abs(k - chin_pos) / 4.0
             pts[k, 1] += chin_pad_frac * fh * w_k
         poly = np.round(pts).astype(np.int32)
@@ -335,6 +361,75 @@ def _lower_face_contour_masks(
     if masks.sum(axis=(1, 2)).max() < max(256, int(0.15 * rect_area)):
         return None
     return masks
+
+
+def _mouth_exclusion_masks(lm, box_for, smooth_sigma=1.0):
+    """Build smooth per-frame [T, SIZE, SIZE] float32 mouth-exclusion masks in [0, 1].
+
+    1.0 covers the lips and mouth opening (plus a jaw-motion margin) so
+    ``restore_skin_detail`` never alters lip or teeth articulation; 0.0 covers
+    surrounding chin/cheek skin.
+    """
+    n = len(lm)
+    valid = np.isfinite(lm).all(axis=(1, 2))
+    if not valid.any():
+        return None
+    key_ids = _OUTER_LIP_LANDMARKS + (
+        LM_FOREHEAD, LM_CHIN, LM_LIP_UP, LM_LIP_LOW, LM_CHEEK_R, LM_CHEEK_L,
+    )
+    n_lip = len(_OUTER_LIP_LANDMARKS)
+    n_pts = len(key_ids)
+    crop_pts = np.full((n, n_pts, 2), np.nan, dtype=np.float64)
+    for t in np.flatnonzero(valid):
+        x0, y0, side = box_for(int(t))
+        if side <= 0:
+            continue
+        crop_pts[t] = (lm[t, key_ids] - np.array([x0, y0], dtype=np.float64)) * (SIZE / side)
+
+    finite_t = np.isfinite(crop_pts).all(axis=(1, 2))
+    if not finite_t.any():
+        return None
+    v_idx = np.flatnonzero(finite_t).astype(np.float64)
+    idx = np.arange(n, dtype=np.float64)
+    for k in range(n_pts):
+        for c in range(2):
+            vals = np.interp(idx, v_idx, crop_pts[finite_t, k, c])
+            crop_pts[:, k, c] = _smooth_1d(vals, sigma=smooth_sigma)
+
+    sample_lips = crop_pts[int(v_idx[len(v_idx) // 2]), :n_lip]
+    has_outer_lips = float(np.ptp(sample_lips[:, 0])) >= 8.0 and float(np.ptp(sample_lips[:, 1])) >= 2.0
+
+    excl = np.zeros((n, SIZE, SIZE), dtype=np.float32)
+    for t in range(n):
+        forehead_y = float(crop_pts[t, n_lip, 1])
+        chin_y = float(crop_pts[t, n_lip + 1, 1])
+        fh = max(chin_y - forehead_y, 1.0)
+        if has_outer_lips:
+            lip_pts = crop_pts[t, :n_lip]
+            lx0, lx1 = float(lip_pts[:, 0].min()), float(lip_pts[:, 0].max())
+            ly0, ly1 = float(lip_pts[:, 1].min()), float(lip_pts[:, 1].max())
+            cx = int(round((lx0 + lx1) * 0.5))
+            cy = int(round((ly0 + ly1) * 0.5 + 0.025 * fh))
+            rx = max(8, int(round((lx1 - lx0) * 0.5 + 0.05 * fh)))
+            ry = max(8, int(round((ly1 - ly0) * 0.5 + 0.08 * fh)))
+        else:
+            lip_up = crop_pts[t, n_lip + 2]
+            lip_low = crop_pts[t, n_lip + 3]
+            cheek_r = crop_pts[t, n_lip + 4]
+            cheek_l = crop_pts[t, n_lip + 5]
+            fw = max(float(cheek_l[0] - cheek_r[0]), 1.0)
+            cx = int(round((cheek_r[0] + cheek_l[0]) * 0.5))
+            cy = int(round((lip_up[1] + lip_low[1]) * 0.5 + 0.025 * fh))
+            rx = max(8, int(round(0.28 * fw)))
+            ry = max(8, int(round(max(abs(lip_low[1] - lip_up[1]) * 0.5, 0.08 * fh) + 0.08 * fh)))
+        canvas = np.zeros((SIZE, SIZE), dtype=np.uint8)
+        cv2.ellipse(canvas, (cx, cy), (rx, ry), 0, 0, 360, 255, -1)
+        excl[t] = np.clip(
+            cv2.GaussianBlur(canvas.astype(np.float32) / 255.0, (0, 0), 6.0),
+            0.0,
+            1.0,
+        )
+    return excl
 
 
 def _has_valid_anchors(mask, config):
@@ -405,6 +500,7 @@ def dub_video(
     sample_fn=None,
     harmonization_config=None,
     composite_mask="box",
+    detail_preserve=0.0,
 ):
     """frames: uint8 [T,H,W,3] at 24 fps; audio: 16 kHz mono. Returns dubbed frames, same shape.
     window_box: crop box and mask from each window's own landmarks (as in training) instead of the whole video.
@@ -414,7 +510,9 @@ def dub_video(
     overlap: frames shared by consecutive windows, linearly cross-faded in crop space (static crop box only).
     harmonize: apply the paper's lower-face color correction before window blending.
     composite_mask: `box` uses the rectangular generation mask (paper default); `contour` keeps the rectangular mask
-    for the diffusion model but composites and harmonizes within a per-frame anatomical lower-face contour."""
+    for the diffusion model but composites and harmonizes within a per-frame anatomical lower-face contour; `tight`
+    hugs inside the nasolabial smile folds while wrapping the chin arc so more of the source cheeks stay untouched.
+    detail_preserve: optional [0, 1] strength for restoring fine source skin micro-texture on non-mouth skin."""
     pipe, whisper, adapter, zero_latents = models
     n, H, W = len(frames), *frames.shape[1:3]
     if mode not in {"auto", "clip", "windowed"}:
@@ -423,6 +521,9 @@ def dub_video(
         raise ValueError(
             f"unknown composite_mask: {composite_mask!r}; expected one of {_COMPOSITE_MASK_MODES}"
         )
+    detail_preserve = float(detail_preserve)
+    if not np.isfinite(detail_preserve) or not 0.0 <= detail_preserve <= 1.0:
+        raise ValueError(f"detail_preserve must be in [0, 1]; got {detail_preserve}")
     mode = "clip" if mode == "auto" and n == NUM_FRAMES else (
         "windowed" if mode == "auto" else mode)
     if mode == "clip" and n != NUM_FRAMES:
@@ -504,10 +605,14 @@ def dub_video(
         box, mask, alpha = region(lm)
     box_for = (lambda idx: frame_boxes[idx]) if frame_boxes is not None else (lambda idx: box)
     contour_masks = None
-    if not window_box and composite_mask == "contour":
-        contour_masks = _lower_face_contour_masks(lm, box_for, mask > 127)
+    mouth_excl_masks = None
+    if not window_box and composite_mask in {"contour", "tight"}:
+        contour_masks = _lower_face_contour_masks(lm, box_for, mask > 127, variant=composite_mask)
         if contour_masks is None:
-            log("contour composite mask unavailable for landmark track; falling back to box mask")
+            log(f"{composite_mask} composite mask unavailable for landmark track; falling back to box mask")
+    if not window_box and detail_preserve > 0.0:
+        mouth_excl_masks = _mouth_exclusion_masks(lm, box_for)
+    detail_feather = min(float(feather), 14.0)
     effective_harmonize = harmonize
     if not window_box and effective_harmonize:
         try:
@@ -536,6 +641,7 @@ def dub_video(
         color_report = None
         window_harmonized = False
         window_contours = None
+        window_mouth_excl = None
         if window_box and not window_has_face:
             written = max(written, start + NUM_FRAMES)
         else:
@@ -545,15 +651,21 @@ def dub_video(
                     crop(f, box) for f in frames_p[start:start + NUM_FRAMES]
                 ])
                 ref_box = box
-                if composite_mask == "contour":
+                if composite_mask in {"contour", "tight"}:
                     window_contours = _lower_face_contour_masks(
-                        lm[start:start + NUM_FRAMES], lambda _: box, mask > 127
+                        lm[start:start + NUM_FRAMES], lambda _: box, mask > 127, variant=composite_mask
+                    )
+                if detail_preserve > 0.0:
+                    window_mouth_excl = _mouth_exclusion_masks(
+                        lm[start:start + NUM_FRAMES], lambda _: box
                     )
             else:
                 crops = source_crops[start:start + NUM_FRAMES]
                 ref_box = box_for(ref_idx)
                 if contour_masks is not None:
                     window_contours = contour_masks[start:start + NUM_FRAMES]
+                if mouth_excl_masks is not None:
+                    window_mouth_excl = mouth_excl_masks[start:start + NUM_FRAMES]
             if window_has_face:
                 clip = {"frames": crops, "mask": mask > 127, "ref": crop(frames_p[ref_idx], ref_box), "prompt": prompt}
                 sample_start = round(start / t_fps * SR)
@@ -583,6 +695,16 @@ def dub_video(
                         )
                         if not window_box:
                             effective_harmonize = False
+                if detail_preserve > 0.0:
+                    detail_mask = window_contours if window_contours is not None else (mask > 127)
+                    gen = restore_skin_detail(
+                        gen,
+                        crops,
+                        detail_mask,
+                        mouth_exclusion_mask=window_mouth_excl,
+                        strength=detail_preserve,
+                        feather_px=detail_feather,
+                    )
             else:
                 gen = crops
             if window_box:
@@ -783,6 +905,7 @@ def dub_video_stream(
     sample_fn=None,
     harmonization_config=None,
     composite_mask="box",
+    detail_preserve=0.0,
 ):
     """Bounded-RAM streaming equivalent of ``dub_video`` for long videos."""
     pipe, whisper, adapter, zero_latents = models
@@ -793,6 +916,9 @@ def dub_video_stream(
         raise ValueError(
             f"unknown composite_mask: {composite_mask!r}; expected one of {_COMPOSITE_MASK_MODES}"
         )
+    detail_preserve = float(detail_preserve)
+    if not np.isfinite(detail_preserve) or not 0.0 <= detail_preserve <= 1.0:
+        raise ValueError(f"detail_preserve must be in [0, 1]; got {detail_preserve}")
     mode = "clip" if mode == "auto" and n == NUM_FRAMES else (
         "windowed" if mode == "auto" else mode)
     if mode == "clip" and n != NUM_FRAMES:
@@ -868,6 +994,8 @@ def dub_video_stream(
     effective_harmonize = harmonize
     frame_boxes = None
     contour_masks = None
+    mouth_excl_masks = None
+    detail_feather = min(float(feather), 14.0)
     if not window_box:
         if use_stabilized:
             frame_boxes = _stabilized_crop_boxes(lm, H + 2 * pad, W + 2 * pad)
@@ -878,10 +1006,12 @@ def dub_video_stream(
             box, mask, alpha = region(lm)
         box_for = (lambda idx: frame_boxes[idx]) if frame_boxes is not None else (lambda idx: box)
         ref_crop = crop(ref_padded, box_for(ref_idx))
-        if composite_mask == "contour":
-            contour_masks = _lower_face_contour_masks(lm, box_for, mask > 127)
+        if composite_mask in {"contour", "tight"}:
+            contour_masks = _lower_face_contour_masks(lm, box_for, mask > 127, variant=composite_mask)
             if contour_masks is None:
-                log("contour composite mask unavailable for landmark track; falling back to box mask")
+                log(f"{composite_mask} composite mask unavailable for landmark track; falling back to box mask")
+        if detail_preserve > 0.0:
+            mouth_excl_masks = _mouth_exclusion_masks(lm, box_for)
         if effective_harmonize:
             try:
                 check_cfg = harmonization_config or HarmonizationConfig()
@@ -928,6 +1058,7 @@ def dub_video_stream(
         color_report = None
         window_harmonized = False
         window_contours = None
+        window_mouth_excl = None
         if window_box and not window_has_face:
             for offset in range(NUM_FRAMES):
                 buf_offset = start - buf_start + offset
@@ -939,9 +1070,13 @@ def dub_video_stream(
                 box, mask, alpha = region(lm[start:end])
                 ref_crop = crop(ref_padded, box)
                 crops = np.stack([crop(f, box) for f in window_frames])
-                if composite_mask == "contour":
+                if composite_mask in {"contour", "tight"}:
                     window_contours = _lower_face_contour_masks(
-                        lm[start:end], lambda _: box, mask > 127
+                        lm[start:end], lambda _: box, mask > 127, variant=composite_mask
+                    )
+                if detail_preserve > 0.0:
+                    window_mouth_excl = _mouth_exclusion_masks(
+                        lm[start:end], lambda _: box
                     )
             else:
                 crops = np.stack([
@@ -950,6 +1085,8 @@ def dub_video_stream(
                 ])
                 if contour_masks is not None:
                     window_contours = contour_masks[start:end]
+                if mouth_excl_masks is not None:
+                    window_mouth_excl = mouth_excl_masks[start:end]
             if window_has_face:
                 clip = {
                     "frames": crops,
@@ -985,6 +1122,16 @@ def dub_video_stream(
                         if not window_box:
                             effective_harmonize = False
                             paste_alpha = alpha
+                if detail_preserve > 0.0:
+                    detail_mask = window_contours if window_contours is not None else (mask > 127)
+                    gen = restore_skin_detail(
+                        gen,
+                        crops,
+                        detail_mask,
+                        mouth_exclusion_mask=window_mouth_excl,
+                        strength=detail_preserve,
+                        feather_px=detail_feather,
+                    )
             else:
                 gen = crops
             if window_box:

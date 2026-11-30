@@ -255,3 +255,96 @@ def harmonize_lower_face(
         "interior_chroma_mae_after": float(np.mean(after)) if after else 0.0,
     }
     return output, report
+
+
+def restore_skin_detail(
+    composited: np.ndarray,
+    source: np.ndarray,
+    mask: np.ndarray,
+    mouth_exclusion_mask: np.ndarray | None = None,
+    strength: float = 0.65,
+    feather_px: float = 14.0,
+    highpass_sigma_px: float = 3.0,
+    macro_sigma_px: float = 9.0,
+    similarity_tau: float = 20.0,
+    max_delta: float = 12.0,
+) -> np.ndarray:
+    """Restore fine source skin luminance micro-texture on non-mouth regions.
+
+    Uses float32 high-pass luminance frequency separation gated by:
+    1. A smooth inward feather inside ``mask`` so exterior pixels stay exact.
+    2. An optional ``mouth_exclusion_mask`` (1.0 on lips/mouth, 0.0 on skin) so
+       dubbed lip and teeth articulation is never altered.
+    3. A macro-luminance similarity gate so regions where jaw motion shifts the
+       chin or shadow boundary do not ghost source structure.
+    """
+    strength = float(strength)
+    if not np.isfinite(strength) or not 0.0 <= strength <= 1.0:
+        raise ValueError(f"detail_preserve strength must be in [0, 1]; got {strength}")
+    composited = np.asarray(composited, dtype=np.uint8)
+    source = np.asarray(source, dtype=np.uint8)
+    if composited.shape != source.shape or composited.ndim != 4 or composited.shape[-1] != 3:
+        raise ValueError("composited and source must be matching [T,H,W,3] RGB arrays")
+    if strength == 0.0:
+        return composited
+
+    mask_bool = np.asarray(mask, dtype=bool)
+    per_frame_mask = mask_bool.ndim == 3
+    if per_frame_mask:
+        if mask_bool.shape != composited.shape[:3]:
+            raise ValueError("per-frame mask must match [T,H,W] of composited frames")
+    elif mask_bool.shape != composited.shape[1:3]:
+        raise ValueError("static mask must match [H,W] of composited frames")
+
+    excl_arr = None
+    per_frame_excl = False
+    if mouth_exclusion_mask is not None:
+        excl_arr = np.clip(np.asarray(mouth_exclusion_mask, dtype=np.float32), 0.0, 1.0)
+        per_frame_excl = excl_arr.ndim == 3
+        if per_frame_excl:
+            if excl_arr.shape != composited.shape[:3]:
+                raise ValueError("per-frame mouth_exclusion_mask must match [T,H,W]")
+        elif excl_arr.shape != composited.shape[1:3]:
+            raise ValueError("static mouth_exclusion_mask must match [H,W]")
+
+    alpha_static = None if per_frame_mask else feather_alpha(mask_bool, feather_px).astype(np.float32)
+    luma_w = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    inv_tau = 1.0 / max(float(similarity_tau), 1e-3)
+    output = composited.copy()
+
+    for index, (comp_frame, src_frame) in enumerate(zip(composited, source)):
+        frame_mask = mask_bool[index] if per_frame_mask else mask_bool
+        if not frame_mask.any():
+            continue
+        alpha = (
+            feather_alpha(frame_mask, feather_px).astype(np.float32)
+            if per_frame_mask
+            else alpha_static
+        )
+        if excl_arr is not None:
+            frame_excl = excl_arr[index] if per_frame_excl else excl_arr
+            non_mouth = 1.0 - frame_excl
+        else:
+            non_mouth = 1.0
+
+        src_f = src_frame.astype(np.float32)
+        comp_f = comp_frame.astype(np.float32)
+        src_y = src_f @ luma_w
+        comp_y = comp_f @ luma_w
+        src_hf = src_y - cv2.GaussianBlur(
+            src_y, (0, 0), highpass_sigma_px, borderType=cv2.BORDER_REFLECT
+        )
+        comp_hf = comp_y - cv2.GaussianBlur(
+            comp_y, (0, 0), highpass_sigma_px, borderType=cv2.BORDER_REFLECT
+        )
+        src_macro = cv2.GaussianBlur(
+            src_y, (0, 0), macro_sigma_px, borderType=cv2.BORDER_REFLECT
+        )
+        comp_macro = cv2.GaussianBlur(
+            comp_y, (0, 0), macro_sigma_px, borderType=cv2.BORDER_REFLECT
+        )
+        w_sim = np.exp(-(((src_macro - comp_macro) * inv_tau) ** 2))
+        weight = (strength * alpha * non_mouth * w_sim).astype(np.float32)
+        delta_y = np.clip(src_hf - comp_hf, -max_delta, max_delta) * weight
+        output[index] = np.clip(np.rint(comp_f + delta_y[..., None]), 0, 255).astype(np.uint8)
+    return output

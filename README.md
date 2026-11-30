@@ -198,11 +198,15 @@ Long-20 benchmark protocol. Color harmonization is enabled by default and can be
 `--luminance-field-strength` (0.0–1.0, default 0.35), and `--feather` (in
 512×512 crop pixels, default 18 harmonized / 15 unharmonized), or disabled for
 ablation with `--no-color-harmonization`. On smiling or high-contrast cheek
-footage where a rectangular paste-back seam is visible across the cheeks,
-`--composite-mask contour` keeps the model's rectangular generation mask intact
-while harmonizing and compositing strictly within a per-frame lower-face
-contour (try `--composite-mask contour --feather 22 --luminance-field-strength
-0.65`). If the opening or closing frames show
+footage where a rectangular paste-back seam or smoothed cheeks are visible,
+`--composite-mask contour` or `--composite-mask tight` keeps the model's
+rectangular generation mask intact while harmonizing and compositing strictly
+within a per-frame lower-face contour (`tight` hugs inside the nasolabial smile
+folds while wrapping the chin arc so more of the source cheeks and skin texture
+stay untouched). You can also add `--detail-preserve` (`0.0`–`1.0`, default
+`0.0`; try `0.5`–`0.75`) to restore fine source skin micro-texture on non-mouth
+skin (e.g. `--composite-mask tight --feather 18 --luminance-field-strength 0.65
+--detail-preserve 0.65`). If the opening or closing frames show
 a brief transition blur, `--lead-in-seconds` and `--lead-out-seconds` (e.g.
 `0.5`) prepend/append silence with held edge frames during inference and trim
 them back out so the final video keeps the original length and audio sync.

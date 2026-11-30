@@ -219,13 +219,18 @@ def load_inference_runtime(model, weight_root, device="cuda", revision=None,
 def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
                feather=None, harmonize=True, chroma_field_strength=None,
                luminance_field_strength=None, composite_mask="box",
-               lead_in_seconds=0.0, lead_out_seconds=0.0):
+               detail_preserve=0.0, lead_in_seconds=0.0, lead_out_seconds=0.0):
     """Run one media pair with an already loaded inference runtime."""
     video = str(video)
     audio = str(audio)
     output = Path(output)
-    if composite_mask not in {"box", "contour"}:
-        raise ValueError(f"composite_mask must be 'box' or 'contour'; got {composite_mask!r}")
+    if composite_mask not in {"box", "contour", "tight"}:
+        raise ValueError(
+            f"composite_mask must be 'box', 'contour', or 'tight'; got {composite_mask!r}"
+        )
+    detail_preserve = float(detail_preserve)
+    if not np.isfinite(detail_preserve) or not 0.0 <= detail_preserve <= 1.0:
+        raise ValueError(f"detail_preserve must be in [0, 1]; got {detail_preserve}")
     effective_feather = 15 if feather is None else int(feather)
     if effective_feather < 1:
         raise ValueError(f"feather must be >= 1; got {feather}")
@@ -289,6 +294,7 @@ def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
             sample_fn=runtime["sample_fn"],
             harmonization_config=harmonization_config,
             composite_mask=composite_mask,
+            detail_preserve=detail_preserve,
         )
         if has_padding:
             generated = generated[lead_in_frames:lead_in_frames + num_frames]
@@ -331,6 +337,7 @@ def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
                 sample_fn=runtime["sample_fn"],
                 harmonization_config=harmonization_config,
                 composite_mask=composite_mask,
+                detail_preserve=detail_preserve,
             )
             if has_padding and target_writer.written != num_frames:
                 raise RuntimeError(
@@ -370,9 +377,13 @@ def main():
         "--luminance-field-strength", type=float, default=None,
         help="spatial luminance strength for color harmonization in [0, 1] (default: 0.35; try 0.60-0.75 on bright/smiling cheeks)")
     parser.add_argument(
-        "--composite-mask", choices=("box", "contour"), default="box",
+        "--composite-mask", choices=("box", "contour", "tight"), default="box",
         help="compositing/harmonization mask shape: 'box' uses the rectangular generation mask (paper default); "
-             "'contour' keeps the rectangular mask for the model but composites within a per-frame lower-face contour to preserve cheeks")
+             "'contour' composites within a per-frame lower-face contour; "
+             "'tight' hugs inside the nasolabial smile folds while wrapping the chin arc so more of the source cheeks and texture come straight from the source video")
+    parser.add_argument(
+        "--detail-preserve", type=float, default=0.0,
+        help="optional [0, 1] strength for restoring fine source skin micro-texture on non-mouth regions (default: 0.0; try 0.5-0.75 on textured close-ups)")
     parser.add_argument(
         "--lead-in-seconds", type=float, default=0.0,
         help="silence + held-first-frame padding prepended before dubbing and trimmed from the output (seconds)")
@@ -408,6 +419,7 @@ def main():
         chroma_field_strength=args.chroma_field_strength,
         luminance_field_strength=args.luminance_field_strength,
         composite_mask=args.composite_mask,
+        detail_preserve=args.detail_preserve,
         lead_in_seconds=args.lead_in_seconds,
         lead_out_seconds=args.lead_out_seconds,
     )

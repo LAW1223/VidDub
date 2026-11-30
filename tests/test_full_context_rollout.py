@@ -8,7 +8,11 @@ import torch
 
 from viddub.causal.sampling import rollout, schedule
 from viddub.full_context import inference
-from viddub.full_context.color_harmonization import HarmonizationConfig, harmonize_lower_face
+from viddub.full_context.color_harmonization import (
+    HarmonizationConfig,
+    harmonize_lower_face,
+    restore_skin_detail,
+)
 from viddub.full_context.runtime import Mp4StreamWriter, write_mp4
 
 
@@ -872,6 +876,41 @@ class StreamingInferenceEquivalenceTests(unittest.TestCase):
             148: (-0.07, 0.98),
             377: (0.07, 0.98),
             152: (0.0, 1.00),
+            # Tight inner-nasolabial teardrop ring points
+            164: (0.0, 0.04),
+            167: (-0.10, 0.05),
+            393: (0.10, 0.05),
+            92: (-0.18, 0.10),
+            322: (0.18, 0.10),
+            186: (-0.23, 0.18),
+            410: (0.23, 0.18),
+            57: (-0.25, 0.28),
+            287: (0.25, 0.28),
+            43: (-0.24, 0.40),
+            273: (0.24, 0.40),
+            194: (-0.22, 0.62),
+            418: (0.22, 0.62),
+            # Outer lip ring points
+            61: (-0.18, 0.28),
+            146: (-0.15, 0.34),
+            91: (-0.11, 0.38),
+            181: (-0.06, 0.40),
+            84: (-0.03, 0.41),
+            17: (0.0, 0.42),
+            314: (0.03, 0.41),
+            405: (0.06, 0.40),
+            321: (0.11, 0.38),
+            375: (0.15, 0.34),
+            291: (0.18, 0.28),
+            409: (0.15, 0.24),
+            270: (0.11, 0.20),
+            269: (0.07, 0.18),
+            267: (0.03, 0.17),
+            0: (0.0, 0.16),
+            37: (-0.03, 0.17),
+            39: (-0.07, 0.18),
+            40: (-0.11, 0.20),
+            185: (-0.15, 0.24),
         }
         for t in range(num_frames):
             # Add a subtle horizontal sway so per-frame tracking is exercised
@@ -1074,7 +1113,7 @@ class StreamingInferenceEquivalenceTests(unittest.TestCase):
             self.assertEqual(captured["feather"], 15)
             self.assertEqual(captured["composite_mask"], "box")
 
-            # 2. Explicit feather + luminance_field_strength + composite_mask="contour"
+            # 2. Explicit feather + luminance_field_strength + composite_mask="tight" + detail_preserve
             infer_cli.infer_file(
                 runtime,
                 "in.mp4",
@@ -1083,7 +1122,8 @@ class StreamingInferenceEquivalenceTests(unittest.TestCase):
                 feather=24,
                 chroma_field_strength=0.45,
                 luminance_field_strength=0.65,
-                composite_mask="contour",
+                composite_mask="tight",
+                detail_preserve=0.65,
             )
             cfg = captured["harmonization_config"]
             self.assertIsNotNone(cfg)
@@ -1091,7 +1131,8 @@ class StreamingInferenceEquivalenceTests(unittest.TestCase):
             self.assertAlmostEqual(cfg.chroma_field_strength, 0.45)
             self.assertAlmostEqual(cfg.luminance_field_strength, 0.65)
             self.assertEqual(captured["feather"], 24)
-            self.assertEqual(captured["composite_mask"], "contour")
+            self.assertEqual(captured["composite_mask"], "tight")
+            self.assertAlmostEqual(captured["detail_preserve"], 0.65)
 
             # 3. Validation errors
             with self.assertRaises(ValueError):
@@ -1100,6 +1141,129 @@ class StreamingInferenceEquivalenceTests(unittest.TestCase):
                 infer_cli.infer_file(runtime, "in.mp4", "in.wav", out_path, composite_mask="invalid")
             with self.assertRaises(ValueError):
                 infer_cli.infer_file(runtime, "in.mp4", "in.wav", out_path, feather=0)
+            with self.assertRaises(ValueError):
+                infer_cli.infer_file(runtime, "in.mp4", "in.wav", out_path, detail_preserve=-0.1)
+            with self.assertRaises(ValueError):
+                infer_cli.infer_file(runtime, "in.mp4", "in.wav", out_path, detail_preserve=1.2)
+
+    def test_tight_composite_mask_preserves_more_cheeks_and_matches_streaming_with_detail_preserve(self):
+        rng = np.random.default_rng(2027)
+        num_frames, H, W = 145, 320, 320
+        frames = rng.integers(60, 190, size=(num_frames, H, W, 3), dtype=np.uint8)
+        audio = np.zeros(int(num_frames / 24.0 * 16000), dtype=np.float32)
+        lm, nfaces = self._anatomical_landmarks(num_frames, H, W, face_size=160.0)
+        models = (None, None, None, None)
+
+        box = inference.crop_box(lm, H, W)
+        rect = inference.lower_face_mask(lm, box) > 127
+        m_contour = inference._lower_face_contour_masks(lm, lambda _: box, rect, variant="contour")
+        m_tight = inference._lower_face_contour_masks(lm, lambda _: box, rect, variant="tight")
+        self.assertIsNotNone(m_contour)
+        self.assertIsNotNone(m_tight)
+        # Tight teardrop mask must edit strictly less area than contour (preserving more cheeks).
+        self.assertLess(int(m_tight.sum()), int(m_contour.sum()))
+
+        def recording_sampler(pipe, whisper, adapter, zero_latents, clip, window_audio,
+                              steps=2, audio_cfg=1.0, seed=0, fps=24):
+            m = clip["mask"]
+            gen = clip["frames"].copy()
+            gen[:, m] = np.clip(gen[:, m].astype(np.int16) + 30, 0, 255).astype(np.uint8)
+            ys, xs = np.nonzero(m)
+            mouth_cy = int(ys.min() + 0.32 * (ys.max() - ys.min()))
+            cx = int(np.mean(xs))
+            gen[:, max(0, mouth_cy - 28):mouth_cy + 28, max(0, cx - 36):cx + 36] = 20
+            return gen
+
+        for detail_preserve in (0.0, 0.7):
+            with mock.patch.object(
+                inference, "detect_landmarks", return_value=(lm.copy(), nfaces.copy())
+            ), mock.patch.object(
+                inference, "detect_landmarks_iter", return_value=(lm.copy(), nfaces.copy())
+            ):
+                out_mem = inference.dub_video(
+                    models,
+                    frames,
+                    audio,
+                    steps=2,
+                    feather=18,
+                    seed=13,
+                    overlap=17,
+                    harmonize=True,
+                    log=lambda *_: None,
+                    sample_fn=recording_sampler,
+                    harmonization_config=HarmonizationConfig(
+                        feather_px=18.0, luminance_field_strength=0.65
+                    ),
+                    composite_mask="tight",
+                    detail_preserve=detail_preserve,
+                )
+                writer = _MemoryWriter()
+                written = inference.dub_video_stream(
+                    models,
+                    _DummyFrameSource(frames, chunk_size=37),
+                    audio,
+                    writer,
+                    steps=2,
+                    feather=18,
+                    seed=13,
+                    overlap=17,
+                    harmonize=True,
+                    log=lambda *_: None,
+                    sample_fn=recording_sampler,
+                    harmonization_config=HarmonizationConfig(
+                        feather_px=18.0, luminance_field_strength=0.65
+                    ),
+                    composite_mask="tight",
+                    detail_preserve=detail_preserve,
+                )
+            self.assertEqual(written, num_frames)
+            self.assertTrue(np.array_equal(out_mem, writer.result()))
+            # Outer-nasolabial lower cheek stays exact source in tight mode.
+            t_mid = num_frames // 2
+            cheek_x = int(round(lm[t_mid, 206, 0]))
+            cheek_y = int(round(lm[t_mid, 206, 1]))
+            self.assertTrue(np.array_equal(out_mem[t_mid, cheek_y, cheek_x], frames[t_mid, cheek_y, cheek_x]))
+            # Central mouth must still be edited.
+            mouth_y = int(round((lm[t_mid, 13, 1] + lm[t_mid, 14, 1]) / 2.0))
+            mouth_x = int(round((lm[t_mid, 234, 0] + lm[t_mid, 454, 0]) / 2.0))
+            self.assertGreater(
+                float(np.abs(out_mem[t_mid, mouth_y, mouth_x].astype(np.float32)
+                             - frames[t_mid, mouth_y, mouth_x].astype(np.float32)).mean()),
+                5.0,
+            )
+
+    def test_restore_skin_detail_transfers_texture_and_excludes_mouth_and_shifted_regions(self):
+        H, W = 160, 160
+        yy, xx = np.mgrid[:H, :W]
+        # Synthetic high-frequency skin pore pattern on a uniform skin tone.
+        pores = (8.0 * np.sin(xx * 1.4) * np.cos(yy * 1.4)).astype(np.float32)
+        base_skin = np.array([150.0, 110.0, 90.0], dtype=np.float32)
+        source = np.clip(np.rint(base_skin + pores[..., None]), 0, 255).astype(np.uint8)[None]
+        # Composited frame has smoothed skin (no pores), plus a dark shifted patch at the bottom.
+        composited = np.broadcast_to(base_skin.astype(np.uint8), (1, H, W, 3)).copy()
+        composited[:, 115:145, 50:110] = np.array([45, 30, 25], dtype=np.uint8)
+
+        mask = np.zeros((H, W), dtype=bool)
+        mask[20:145, 25:135] = True
+        mouth_excl = np.zeros((H, W), dtype=np.float32)
+        mouth_excl[55:85, 55:105] = 1.0
+
+        # strength=0.0 is an exact no-op
+        noop = restore_skin_detail(composited, source, mask, mouth_excl, strength=0.0)
+        self.assertTrue(np.array_equal(noop, composited))
+
+        out = restore_skin_detail(composited, source, mask, mouth_excl, strength=0.8)
+        # Outside mask: bit-for-bit unchanged
+        self.assertTrue(np.array_equal(out[0][~mask], composited[0][~mask]))
+        # Inside mouth exclusion (lips): bit-for-bit unchanged
+        self.assertTrue(np.array_equal(out[0, 60:80, 60:100], composited[0, 60:80, 60:100]))
+        # On matching non-mouth skin (e.g. chin/cheek at y=92..108, x=60..100): high-freq detail restored!
+        src_std = float(source[0, 92:108, 60:100, 0].astype(np.float32).std())
+        out_std = float(out[0, 92:108, 60:100, 0].astype(np.float32).std())
+        self.assertGreater(out_std, 0.55 * src_std)
+        # On strongly shifted macro-luminance region (y=122..135, x=60..100): similarity gate suppresses transfer
+        shifted_std = float(out[0, 122:135, 60:100, 0].astype(np.float32).std())
+        self.assertLess(shifted_std, 0.25)
 
 
 if __name__ == "__main__":
