@@ -106,6 +106,33 @@ def load_release(model_dir, device):
     return config, pipe, whisper, adapter
 
 
+def parse_audio_cfg(value, num_steps=None):
+    """Parse scalar or comma-separated per-step audio CFG (e.g. '1.0' or '2.0,1.4')."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        parts = [part.strip() for part in value.split(",") if part.strip()]
+        if not parts:
+            raise ValueError("audio_cfg cannot be empty")
+        values = [float(part) for part in parts]
+    elif isinstance(value, (int, float)):
+        values = [float(value)]
+    else:
+        values = [float(item) for item in value]
+        if not values:
+            raise ValueError("audio_cfg sequence cannot be empty")
+    for item in values:
+        if not (item == item) or item < 1.0 or item == float("inf"):
+            raise ValueError(f"audio_cfg values must be finite and >= 1.0; got {value!r}")
+    if len(values) == 1:
+        return values[0]
+    if num_steps is not None and len(values) != int(num_steps):
+        raise ValueError(
+            f"audio_cfg schedule length ({len(values)}) must equal steps ({num_steps})"
+        )
+    return tuple(values)
+
+
 def two_step_sampler(model, config):
     @torch.no_grad()
     def sample(pipe, whisper, adapter, zero, clip, audio, steps=None,
@@ -114,8 +141,7 @@ def two_step_sampler(model, config):
         if steps is not None and int(steps) != trained_steps:
             raise ValueError(
                 f"This checkpoint was trained for {trained_steps} steps; got {steps}")
-        if float(audio_cfg) != 1.0:
-            raise ValueError("VidDub DMD checkpoints require audio CFG 1")
+        resolved_audio_cfg = parse_audio_cfg(audio_cfg, num_steps=trained_steps)
         num_frames = len(clip["frames"])
         video = to_video_tensor(clip["frames"], pipe)
         keep = torch.from_numpy(~clip["mask"]).to(video)[None, None, None]
@@ -147,7 +173,7 @@ def two_step_sampler(model, config):
                 model, x0.to(torch.bfloat16), conditions,
                 schedule(trained_steps, float(config["shift"]), x0.device),
                 noise=noise, use_cache=bool(config.get("causal", False)),
-                audio_cfg=1.0)
+                audio_cfg=resolved_audio_cfg)
         video = pipe.vae.decode(
             output[:, :, int(config["num_reference_latents"]):].to(pipe.torch_dtype),
             device=pipe.device)
@@ -219,7 +245,8 @@ def load_inference_runtime(model, weight_root, device="cuda", revision=None,
 def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
                feather=None, harmonize=True, chroma_field_strength=None,
                luminance_field_strength=None, composite_mask="box",
-               detail_preserve=0.0, lead_in_seconds=0.0, lead_out_seconds=0.0):
+               detail_preserve=0.0, lead_in_seconds=0.0, lead_out_seconds=0.0,
+               audio_cfg=None, deroll=True):
     """Run one media pair with an already loaded inference runtime."""
     video = str(video)
     audio = str(audio)
@@ -277,7 +304,11 @@ def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
     else:
         infer_waveform = waveform
     output.parent.mkdir(parents=True, exist_ok=True)
-    audio_cfg = float(runtime.get("audio_cfg", 1.0))
+    effective_audio_cfg = (
+        parse_audio_cfg(audio_cfg, num_steps=runtime["steps"])
+        if audio_cfg is not None
+        else parse_audio_cfg(runtime.get("audio_cfg", 1.0), num_steps=runtime["steps"])
+    )
     padded_num_frames = num_frames + lead_in_frames + lead_out_frames
     if padded_num_frames <= 162:
         frames = reader[:].asnumpy()
@@ -289,12 +320,13 @@ def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
             )
         generated = dub_video(
             runtime["models"], frames, infer_waveform,
-            steps=runtime["steps"], audio_cfg=audio_cfg, feather=effective_feather, seed=seed,
+            steps=runtime["steps"], audio_cfg=effective_audio_cfg, feather=effective_feather, seed=seed,
             fps=fps, overlap=overlap, mode=mode, harmonize=harmonize,
             sample_fn=runtime["sample_fn"],
             harmonization_config=harmonization_config,
             composite_mask=composite_mask,
             detail_preserve=detail_preserve,
+            deroll=deroll,
         )
         if has_padding:
             generated = generated[lead_in_frames:lead_in_frames + num_frames]
@@ -327,7 +359,7 @@ def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
                 infer_waveform,
                 target_writer,
                 steps=runtime["steps"],
-                audio_cfg=audio_cfg,
+                audio_cfg=effective_audio_cfg,
                 feather=effective_feather,
                 seed=seed,
                 fps=fps,
@@ -338,6 +370,7 @@ def infer_file(runtime, video, audio, output, seed=0, mode="auto", overlap=17,
                 harmonization_config=harmonization_config,
                 composite_mask=composite_mask,
                 detail_preserve=detail_preserve,
+                deroll=deroll,
             )
             if has_padding and target_writer.written != num_frames:
                 raise RuntimeError(
@@ -393,6 +426,12 @@ def main():
     parser.add_argument(
         "--feather", type=int, default=None,
         help="compositing feather width in 512x512 crop pixels (applies to both color harmonization and --no-color-harmonization; defaults: 18 harmonized, 15 unharmonized)")
+    parser.add_argument(
+        "--audio-cfg", default=None,
+        help="Optional audio CFG override: scalar (e.g. '1.6') or comma-separated per-step schedule (e.g. '2.0,1.4')")
+    parser.add_argument(
+        "--no-deroll", action="store_true",
+        help="disable automatic eye-line roll stabilization on tilted talking heads")
     parser.add_argument("--sft-steps", type=int,
                         help="Override SFT sampling steps; default from config")
     parser.add_argument("--sft-audio-cfg", type=float,
@@ -422,6 +461,8 @@ def main():
         detail_preserve=args.detail_preserve,
         lead_in_seconds=args.lead_in_seconds,
         lead_out_seconds=args.lead_out_seconds,
+        audio_cfg=args.audio_cfg,
+        deroll=not args.no_deroll,
     )
     print(f"Wrote {args.output}")
 

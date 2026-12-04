@@ -70,6 +70,8 @@ _OUTER_LIP_LANDMARKS = (
     61, 146, 91, 181, 84, 17, 314, 405, 321, 375,
     291, 409, 270, 269, 267, 0, 37, 39, 40, 185,
 )
+_EYE_R_LANDMARKS = (33, 133)
+_EYE_L_LANDMARKS = (362, 263)
 _COMPOSITE_MASK_MODES = ("box", "contour", "tight")
 _NO_FACE_ERROR = (
     "no face landmarks detected in any frame "
@@ -272,6 +274,107 @@ def _stabilized_lower_face_mask(lm, boxes, feather):
     return mask, alpha
 
 
+def _has_significant_roll(lm, threshold_deg=6.0, min_eye_dist=8.0):
+    """Return True when valid eye landmarks show head roll exceeding ``threshold_deg``."""
+    valid = np.isfinite(lm).all(axis=(1, 2))
+    if valid.sum() < 2:
+        return False
+    lm_v = lm[valid]
+    re = lm_v[:, _EYE_R_LANDMARKS, :].mean(axis=1)
+    le = lm_v[:, _EYE_L_LANDMARKS, :].mean(axis=1)
+    dx = le[:, 0] - re[:, 0]
+    dy = le[:, 1] - re[:, 1]
+    eye_dist = np.hypot(dx, dy)
+    good = eye_dist >= float(min_eye_dist)
+    if good.sum() < 2:
+        return False
+    angles = np.abs(np.degrees(np.arctan2(dy[good], dx[good])))
+    return float(np.percentile(angles, 95)) > float(threshold_deg)
+
+
+def _stabilized_similarity_transforms(
+    lm, smooth_sigma=1.5, roll_sigma=2.0, max_roll_deg=35.0
+):
+    """Build smooth per-frame similarity transforms mapping frames -> upright 512x512 crops."""
+    n = len(lm)
+    valid = np.isfinite(lm).all(axis=(1, 2))
+    v_idx = np.flatnonzero(valid).astype(np.float64)
+    idx = np.arange(n, dtype=np.float64)
+    lm_v = lm[valid]
+
+    cx_v = (lm_v[:, :, 0].min(axis=1) + lm_v[:, :, 0].max(axis=1)) * 0.5
+    cy_v = (lm_v[:, :, 1].min(axis=1) + lm_v[:, :, 1].max(axis=1)) * 0.5
+    sz_v = np.maximum(np.ptp(lm_v[:, :, 0], axis=1), np.ptp(lm_v[:, :, 1], axis=1))
+
+    cx = _smooth_1d(np.interp(idx, v_idx, cx_v), sigma=smooth_sigma)
+    cy = _smooth_1d(np.interp(idx, v_idx, cy_v), sigma=smooth_sigma)
+    sz = _smooth_1d(np.interp(idx, v_idx, sz_v), sigma=smooth_sigma)
+
+    re = lm_v[:, _EYE_R_LANDMARKS, :].mean(axis=1)
+    le = lm_v[:, _EYE_L_LANDMARKS, :].mean(axis=1)
+    angles = np.clip(
+        np.degrees(np.arctan2(le[:, 1] - re[:, 1], le[:, 0] - re[:, 0])),
+        -float(max_roll_deg),
+        float(max_roll_deg),
+    )
+    roll_deg = _smooth_1d(np.interp(idx, v_idx, angles), sigma=roll_sigma)
+
+    mats, inv_mats = [], []
+    lm_stab = np.full_like(lm, np.nan, dtype=np.float32)
+    for t in range(n):
+        side = max(float(sz[t]) * CROP_SCALE, 32.0)
+        scale = SIZE / side
+        mat = cv2.getRotationMatrix2D((float(cx[t]), float(cy[t])), float(roll_deg[t]), scale)
+        mat[0, 2] += SIZE * 0.5 - cx[t]
+        mat[1, 2] += SIZE * 0.5 - cy[t]
+        inv_mat = cv2.invertAffineTransform(mat)
+        mats.append(mat)
+        inv_mats.append(inv_mat)
+        if valid[t]:
+            pts = lm[t]
+            ones = np.ones((len(pts), 1), dtype=np.float64)
+            lm_stab[t] = (np.hstack([pts, ones]) @ mat.T).astype(np.float32)
+
+    return mats, inv_mats, lm_stab, roll_deg
+
+
+def _stabilized_affine_lower_face_mask(lm_stab, feather):
+    """Compute a tight lower-face mask in roll-stabilized 512x512 crop coordinates."""
+    valid_idx = np.flatnonzero(np.isfinite(lm_stab).all(axis=(1, 2)))
+    tops, bottoms, lefts, rights = [], [], [], []
+    for t in valid_idx:
+        fh = max(float(lm_stab[t, LM_CHIN, 1] - lm_stab[t, LM_FOREHEAD, 1]), 1.0)
+        tops.append(float(lm_stab[t, LM_NOSE_BOTTOM, 1]))
+        bottoms.append(float(lm_stab[t, LM_CHIN, 1]) + 0.1 * fh)
+        lefts.append(float(lm_stab[t, LM_CHEEK_R, 0]))
+        rights.append(float(lm_stab[t, LM_CHEEK_L, 0]))
+
+    l = int(round(min(lefts)))
+    t_top = int(round(min(tops)))
+    r = int(round(max(rights)))
+    b = int(round(max(bottoms)))
+    mask = np.zeros((SIZE, SIZE), np.uint8)
+    mask[max(t_top, 0):min(b, SIZE), max(l, 0):min(r, SIZE)] = 255
+    alpha = cv2.GaussianBlur(mask, (0, 0), feather).astype(np.float32) / 255
+    return mask, alpha
+
+
+def paste_back_affine(frame, gen, inv_mat, alpha):
+    """Inverse-affine blend a roll-stabilized 512x512 crop back into the full frame."""
+    h, w = frame.shape[:2]
+    warped_gen = cv2.warpAffine(
+        gen, inv_mat, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT
+    )
+    warped_alpha = cv2.warpAffine(
+        alpha.astype(np.float32), inv_mat, (w, h),
+        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+    )[..., None]
+    return (
+        frame.astype(np.float32) * (1.0 - warped_alpha)
+        + warped_gen.astype(np.float32) * warped_alpha
+    ).round().astype(np.uint8)
+
+
 def _lower_face_contour_masks(
     lm,
     box_for,
@@ -315,10 +418,13 @@ def _lower_face_contour_masks(
     n_pts = len(key_ids)
     crop_pts = np.full((n, n_pts, 2), np.nan, dtype=np.float64)
     for t in np.flatnonzero(valid):
-        x0, y0, side = box_for(int(t))
-        if side <= 0:
-            continue
-        crop_pts[t] = (lm[t, key_ids] - np.array([x0, y0], dtype=np.float64)) * (SIZE / side)
+        if box_for is None:
+            crop_pts[t] = lm[t, key_ids]
+        else:
+            x0, y0, side = box_for(int(t))
+            if side <= 0:
+                continue
+            crop_pts[t] = (lm[t, key_ids] - np.array([x0, y0], dtype=np.float64)) * (SIZE / side)
 
     finite_t = np.isfinite(crop_pts).all(axis=(1, 2))
     if not finite_t.any():
@@ -381,10 +487,13 @@ def _mouth_exclusion_masks(lm, box_for, smooth_sigma=1.0):
     n_pts = len(key_ids)
     crop_pts = np.full((n, n_pts, 2), np.nan, dtype=np.float64)
     for t in np.flatnonzero(valid):
-        x0, y0, side = box_for(int(t))
-        if side <= 0:
-            continue
-        crop_pts[t] = (lm[t, key_ids] - np.array([x0, y0], dtype=np.float64)) * (SIZE / side)
+        if box_for is None:
+            crop_pts[t] = lm[t, key_ids]
+        else:
+            x0, y0, side = box_for(int(t))
+            if side <= 0:
+                continue
+            crop_pts[t] = (lm[t, key_ids] - np.array([x0, y0], dtype=np.float64)) * (SIZE / side)
 
     finite_t = np.isfinite(crop_pts).all(axis=(1, 2))
     if not finite_t.any():
@@ -501,6 +610,7 @@ def dub_video(
     harmonization_config=None,
     composite_mask="box",
     detail_preserve=0.0,
+    deroll=True,
 ):
     """frames: uint8 [T,H,W,3] at 24 fps; audio: 16 kHz mono. Returns dubbed frames, same shape.
     window_box: crop box and mask from each window's own landmarks (as in training) instead of the whole video.
@@ -569,20 +679,24 @@ def dub_video(
     face = np.nanmedian(face_sizes)
     if not np.isfinite(face):
         raise RuntimeError("face landmark extent is not finite")
-    pad = max(0, int(np.ceil((face * CROP_SCALE - min(H, W)) / 2)) + 1)
-    if pad <= 1:
-        pad = 0
-    use_stabilized = (not window_box) and _needs_stabilized_tracking(
-        lm + pad, crop_box(lm + pad, H + 2 * pad, W + 2 * pad)
-    )
-    if use_stabilized:
-        pad = max(pad, _stabilized_edge_pad(lm, H, W))
-    if pad > 1:
-        frames_p = np.pad(frames, ((0, 0), (pad, pad), (pad, pad), (0, 0)), mode="edge")
-        lm = lm + pad
-    else:
+    use_deroll = (not window_box) and bool(deroll) and _has_significant_roll(lm)
+    if use_deroll:
         pad, frames_p = 0, frames
-    ref_idx = int(np.nanargmax(lm[:, LM_LIP_LOW, 1] - lm[:, LM_LIP_UP, 1]))
+        use_stabilized = True
+    else:
+        pad = max(0, int(np.ceil((face * CROP_SCALE - min(H, W)) / 2)) + 1)
+        if pad <= 1:
+            pad = 0
+        use_stabilized = (not window_box) and _needs_stabilized_tracking(
+            lm + pad, crop_box(lm + pad, H + 2 * pad, W + 2 * pad)
+        )
+        if use_stabilized:
+            pad = max(pad, _stabilized_edge_pad(lm, H, W))
+        if pad > 1:
+            frames_p = np.pad(frames, ((0, 0), (pad, pad), (pad, pad), (0, 0)), mode="edge")
+            lm = lm + pad
+        else:
+            pad, frames_p = 0, frames
 
     def region(lm_w):
         box = crop_box(lm_w, H + 2 * pad, W + 2 * pad)
@@ -594,24 +708,40 @@ def dub_video(
         return cv2.resize(f[y0:y0 + side, x0:x0 + side], (SIZE, SIZE), interpolation=cv2.INTER_AREA)
 
     # Default: one crop box and one mask for the whole video, keeping the mouth region stable across windows.
-    # When head motion would clip the crop or bloat the union mask onto neck/chest, track per frame.
+    # When head motion or roll would clip/tilt the crop or bloat the union mask, track per frame.
     frame_boxes = None
-    if use_stabilized:
+    affine_mats = None
+    affine_inv_mats = None
+    lm_for_masks = lm
+    if use_deroll:
+        affine_mats, affine_inv_mats, lm_stab, roll_deg = _stabilized_similarity_transforms(lm)
+        mask, alpha = _stabilized_affine_lower_face_mask(lm_stab, feather)
+        ref_idx = int(np.nanargmax(lm_stab[:, LM_LIP_LOW, 1] - lm_stab[:, LM_LIP_UP, 1]))
+        lm_for_masks = lm_stab
+        box_for = None
+        log(
+            f"significant head roll detected (max {float(np.abs(roll_deg).max()):.1f} deg); "
+            "enabling roll-stabilized similarity face tracking"
+        )
+    elif use_stabilized:
         frame_boxes = _stabilized_crop_boxes(lm, H + 2 * pad, W + 2 * pad)
         box = frame_boxes[0]
         mask, alpha = _stabilized_lower_face_mask(lm, frame_boxes, feather)
+        ref_idx = int(np.nanargmax(lm[:, LM_LIP_LOW, 1] - lm[:, LM_LIP_UP, 1]))
+        box_for = lambda idx: frame_boxes[idx]
         log("significant head motion detected; enabling stabilized per-frame face tracking")
     else:
         box, mask, alpha = region(lm)
-    box_for = (lambda idx: frame_boxes[idx]) if frame_boxes is not None else (lambda idx: box)
+        ref_idx = int(np.nanargmax(lm[:, LM_LIP_LOW, 1] - lm[:, LM_LIP_UP, 1]))
+        box_for = lambda idx: box
     contour_masks = None
     mouth_excl_masks = None
     if not window_box and composite_mask in {"contour", "tight"}:
-        contour_masks = _lower_face_contour_masks(lm, box_for, mask > 127, variant=composite_mask)
+        contour_masks = _lower_face_contour_masks(lm_for_masks, box_for, mask > 127, variant=composite_mask)
         if contour_masks is None:
             log(f"{composite_mask} composite mask unavailable for landmark track; falling back to box mask")
     if not window_box and detail_preserve > 0.0:
-        mouth_excl_masks = _mouth_exclusion_masks(lm, box_for)
+        mouth_excl_masks = _mouth_exclusion_masks(lm_for_masks, box_for)
     detail_feather = min(float(feather), 14.0)
     effective_harmonize = harmonize
     if not window_box and effective_harmonize:
@@ -632,7 +762,16 @@ def dub_video(
     crop_output = None
     written = 0
     if not window_box:
-        source_crops = np.stack([crop(f, box_for(i)) for i, f in enumerate(frames_p)])
+        if use_deroll:
+            source_crops = np.stack([
+                cv2.warpAffine(
+                    f, affine_mats[i], (SIZE, SIZE),
+                    flags=cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE,
+                )
+                for i, f in enumerate(frames_p)
+            ])
+        else:
+            source_crops = np.stack([crop(f, box_for(i)) for i, f in enumerate(frames_p)])
         crop_output = np.empty_like(source_crops)
     for window_index, start in enumerate(starts):
         window_has_face = bool(paste_frame[start:start + NUM_FRAMES].any())
@@ -650,7 +789,7 @@ def dub_video(
                 crops = np.stack([
                     crop(f, box) for f in frames_p[start:start + NUM_FRAMES]
                 ])
-                ref_box = box
+                ref_crop = crop(frames_p[ref_idx], box)
                 if composite_mask in {"contour", "tight"}:
                     window_contours = _lower_face_contour_masks(
                         lm[start:start + NUM_FRAMES], lambda _: box, mask > 127, variant=composite_mask
@@ -661,13 +800,13 @@ def dub_video(
                     )
             else:
                 crops = source_crops[start:start + NUM_FRAMES]
-                ref_box = box_for(ref_idx)
+                ref_crop = source_crops[ref_idx]
                 if contour_masks is not None:
                     window_contours = contour_masks[start:start + NUM_FRAMES]
                 if mouth_excl_masks is not None:
                     window_mouth_excl = mouth_excl_masks[start:start + NUM_FRAMES]
             if window_has_face:
-                clip = {"frames": crops, "mask": mask > 127, "ref": crop(frames_p[ref_idx], ref_box), "prompt": prompt}
+                clip = {"frames": crops, "mask": mask > 127, "ref": ref_crop, "prompt": prompt}
                 sample_start = round(start / t_fps * SR)
                 sample_count = round(NUM_FRAMES / t_fps * SR)
                 a = audio[sample_start:sample_start + sample_count]
@@ -760,8 +899,14 @@ def dub_video(
                         else paste_alpha
                     )
                 )
-                out[index] = paste_back(
-                    frames_p[index], generated, box_for(index), frame_alpha)
+                if use_deroll:
+                    out[index] = paste_back_affine(
+                        frames_p[index], generated, affine_inv_mats[index], frame_alpha
+                    )
+                else:
+                    out[index] = paste_back(
+                        frames_p[index], generated, box_for(index), frame_alpha
+                    )
     return out[:, pad:pad + H, pad:pad + W]
 
 
@@ -906,6 +1051,7 @@ def dub_video_stream(
     harmonization_config=None,
     composite_mask="box",
     detail_preserve=0.0,
+    deroll=True,
 ):
     """Bounded-RAM streaming equivalent of ``dub_video`` for long videos."""
     pipe, whisper, adapter, zero_latents = models
@@ -963,24 +1109,23 @@ def dub_video_stream(
     face = np.nanmedian(face_sizes)
     if not np.isfinite(face):
         raise RuntimeError("face landmark extent is not finite")
-    pad = max(0, int(np.ceil((face * CROP_SCALE - min(H, W)) / 2)) + 1)
-    if pad <= 1:
+    use_deroll = (not window_box) and bool(deroll) and _has_significant_roll(lm)
+    if use_deroll:
         pad = 0
-    use_stabilized = (not window_box) and _needs_stabilized_tracking(
-        lm + pad, crop_box(lm + pad, H + 2 * pad, W + 2 * pad)
-    )
-    if use_stabilized:
-        pad = max(pad, _stabilized_edge_pad(lm, H, W))
-    if pad > 1:
-        lm = lm + pad
+        use_stabilized = True
     else:
-        pad = 0
-    ref_idx = int(np.nanargmax(lm[:, LM_LIP_LOW, 1] - lm[:, LM_LIP_UP, 1]))
-    ref_raw = frame_source.get_frame(ref_idx)
-    ref_padded = (
-        np.pad(ref_raw, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
-        if pad > 1 else ref_raw
-    )
+        pad = max(0, int(np.ceil((face * CROP_SCALE - min(H, W)) / 2)) + 1)
+        if pad <= 1:
+            pad = 0
+        use_stabilized = (not window_box) and _needs_stabilized_tracking(
+            lm + pad, crop_box(lm + pad, H + 2 * pad, W + 2 * pad)
+        )
+        if use_stabilized:
+            pad = max(pad, _stabilized_edge_pad(lm, H, W))
+        if pad > 1:
+            lm = lm + pad
+        else:
+            pad = 0
 
     def region(lm_w):
         box = crop_box(lm_w, H + 2 * pad, W + 2 * pad)
@@ -993,25 +1138,50 @@ def dub_video_stream(
 
     effective_harmonize = harmonize
     frame_boxes = None
+    affine_mats = None
+    affine_inv_mats = None
     contour_masks = None
     mouth_excl_masks = None
     detail_feather = min(float(feather), 14.0)
     if not window_box:
-        if use_stabilized:
-            frame_boxes = _stabilized_crop_boxes(lm, H + 2 * pad, W + 2 * pad)
-            box = frame_boxes[0]
-            mask, alpha = _stabilized_lower_face_mask(lm, frame_boxes, feather)
-            log("significant head motion detected; enabling stabilized per-frame face tracking")
+        lm_for_masks = lm
+        if use_deroll:
+            affine_mats, affine_inv_mats, lm_stab, roll_deg = _stabilized_similarity_transforms(lm)
+            mask, alpha = _stabilized_affine_lower_face_mask(lm_stab, feather)
+            ref_idx = int(np.nanargmax(lm_stab[:, LM_LIP_LOW, 1] - lm_stab[:, LM_LIP_UP, 1]))
+            lm_for_masks = lm_stab
+            box_for = None
+            ref_raw = frame_source.get_frame(ref_idx)
+            ref_crop = cv2.warpAffine(
+                ref_raw, affine_mats[ref_idx], (SIZE, SIZE),
+                flags=cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE,
+            )
+            log(
+                f"significant head roll detected (max {float(np.abs(roll_deg).max()):.1f} deg); "
+                "enabling roll-stabilized similarity face tracking"
+            )
         else:
-            box, mask, alpha = region(lm)
-        box_for = (lambda idx: frame_boxes[idx]) if frame_boxes is not None else (lambda idx: box)
-        ref_crop = crop(ref_padded, box_for(ref_idx))
+            if use_stabilized:
+                frame_boxes = _stabilized_crop_boxes(lm, H + 2 * pad, W + 2 * pad)
+                box = frame_boxes[0]
+                mask, alpha = _stabilized_lower_face_mask(lm, frame_boxes, feather)
+                log("significant head motion detected; enabling stabilized per-frame face tracking")
+            else:
+                box, mask, alpha = region(lm)
+            box_for = (lambda idx: frame_boxes[idx]) if frame_boxes is not None else (lambda idx: box)
+            ref_idx = int(np.nanargmax(lm[:, LM_LIP_LOW, 1] - lm[:, LM_LIP_UP, 1]))
+            ref_raw = frame_source.get_frame(ref_idx)
+            ref_padded = (
+                np.pad(ref_raw, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
+                if pad > 1 else ref_raw
+            )
+            ref_crop = crop(ref_padded, box_for(ref_idx))
         if composite_mask in {"contour", "tight"}:
-            contour_masks = _lower_face_contour_masks(lm, box_for, mask > 127, variant=composite_mask)
+            contour_masks = _lower_face_contour_masks(lm_for_masks, box_for, mask > 127, variant=composite_mask)
             if contour_masks is None:
                 log(f"{composite_mask} composite mask unavailable for landmark track; falling back to box mask")
         if detail_preserve > 0.0:
-            mouth_excl_masks = _mouth_exclusion_masks(lm, box_for)
+            mouth_excl_masks = _mouth_exclusion_masks(lm_for_masks, box_for)
         if effective_harmonize:
             try:
                 check_cfg = harmonization_config or HarmonizationConfig()
@@ -1027,6 +1197,13 @@ def dub_video_stream(
                 log(f"color harmonization skipped: {exc} (falling back to feathered blending)")
                 effective_harmonize = False
         paste_alpha = (mask > 127).astype(np.float32) if effective_harmonize else alpha
+    else:
+        ref_idx = int(np.nanargmax(lm[:, LM_LIP_LOW, 1] - lm[:, LM_LIP_UP, 1]))
+        ref_raw = frame_source.get_frame(ref_idx)
+        ref_padded = (
+            np.pad(ref_raw, ((pad, pad), (pad, pad), (0, 0)), mode="edge")
+            if pad > 1 else ref_raw
+        )
 
     chunk_iter = iter(frame_source.iter_chunks())
     src_buf = deque()
@@ -1079,10 +1256,19 @@ def dub_video_stream(
                         lm[start:end], lambda _: box
                     )
             else:
-                crops = np.stack([
-                    crop(f, box_for(start + offset))
-                    for offset, f in enumerate(window_frames)
-                ])
+                if use_deroll:
+                    crops = np.stack([
+                        cv2.warpAffine(
+                            f, affine_mats[start + offset], (SIZE, SIZE),
+                            flags=cv2.INTER_AREA, borderMode=cv2.BORDER_REPLICATE,
+                        )
+                        for offset, f in enumerate(window_frames)
+                    ])
+                else:
+                    crops = np.stack([
+                        crop(f, box_for(start + offset))
+                        for offset, f in enumerate(window_frames)
+                    ])
                 if contour_masks is not None:
                     window_contours = contour_masks[start:end]
                 if mouth_excl_masks is not None:
@@ -1202,9 +1388,14 @@ def dub_video_stream(
                             else paste_alpha
                         )
                     )
-                    pasted = paste_back(
-                        src_buf[offset], crop_buf[offset], box_for(frame_idx), frame_alpha
-                    )
+                    if use_deroll:
+                        pasted = paste_back_affine(
+                            src_buf[offset], crop_buf[offset], affine_inv_mats[frame_idx], frame_alpha
+                        )
+                    else:
+                        pasted = paste_back(
+                            src_buf[offset], crop_buf[offset], box_for(frame_idx), frame_alpha
+                        )
                 else:
                     pasted = src_buf[offset]
                 out_chunk[offset] = pasted[pad:pad + H, pad:pad + W]

@@ -222,7 +222,10 @@ class CausalWanDub(nn.Module):
         # Project each distinct timestep before spatial expansion. Projecting
         # thousands of repeated BF16 rows selects different GEMM kernels than
         # the original single-timestep path and needlessly amplifies rounding.
-        unique_ts, inverse = torch.unique(ts, return_inverse=True)
+        # Cast BF16 to float32 for torch.unique compatibility on PyTorch 2.5 CUDA.
+        ts_for_unique = ts.float() if ts.dtype == torch.bfloat16 else ts
+        unique_ts, inverse = torch.unique(ts_for_unique, return_inverse=True)
+        unique_ts = unique_ts.to(ts.dtype)
         time_values, mod_values = [], []
         for value in unique_ts.unbind():
             emb = self.dit.time_embedding(_sinusoidal(self.dit.freq_dim, value[None]))

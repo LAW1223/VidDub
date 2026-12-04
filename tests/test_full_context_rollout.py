@@ -1265,6 +1265,107 @@ class StreamingInferenceEquivalenceTests(unittest.TestCase):
         shifted_std = float(out[0, 122:135, 60:100, 0].astype(np.float32).std())
         self.assertLess(shifted_std, 0.25)
 
+    def test_rollout_per_step_audio_cfg_schedule_and_parse(self):
+        from scripts.infer import parse_audio_cfg
+
+        self.assertEqual(parse_audio_cfg("1.0", num_steps=2), 1.0)
+        self.assertEqual(parse_audio_cfg("2.0,1.4", num_steps=2), (2.0, 1.4))
+        self.assertEqual(parse_audio_cfg([2.0, 1.4], num_steps=2), (2.0, 1.4))
+        with self.assertRaises(ValueError):
+            parse_audio_cfg("2.0,1.4,1.2", num_steps=2)
+        with self.assertRaises(ValueError):
+            parse_audio_cfg("0.5", num_steps=2)
+
+        class _AudioSensitiveModel(torch.nn.Module):
+            causal = False
+            config = _FullContextConfig()
+
+            def __init__(self):
+                super().__init__()
+                self.drop_flags = []
+
+            def forward(self, latents, timesteps, context, vace_context, whisper_hs,
+                        num_frames, drop_audio=None, **kwargs):
+                is_null = bool(drop_audio is not None and drop_audio.any())
+                self.drop_flags.append(is_null)
+                return torch.full_like(latents, 0.0 if is_null else 1.0)
+
+        model = _AudioSensitiveModel()
+        ref = torch.zeros(1, 2, 4, 2, 2)
+        conds = {
+            "context": torch.zeros(1, 1, 1),
+            "vace_context": torch.zeros(1, 3, 4, 2, 2),
+            "whisper_hs": torch.zeros(1, 1, 1),
+            "num_frames": 13,
+        }
+        sigmas = schedule(2)
+        out_guided = rollout(
+            model, ref, conds, sigmas,
+            noise=torch.zeros_like(ref), use_cache=False, audio_cfg=(2.0, 1.0),
+        )
+        # Step 0 has cfg=2.0 (2 forward passes: cond + null); step 1 has cfg=1.0 (1 pass: cond only)
+        self.assertEqual(model.drop_flags, [False, True, False])
+        expected_delta = (sigmas[1] - sigmas[0]) * 2.0 + (sigmas[2] - sigmas[1]) * 1.0
+        self.assertTrue(torch.allclose(out_guided, torch.full_like(ref, float(expected_delta)), atol=1e-5))
+
+    def test_roll_stabilized_tracking_and_stream_equivalence(self):
+        rng = np.random.default_rng(77)
+        num_frames = 145
+        H, W = 360, 480
+        frames = rng.integers(40, 210, size=(num_frames, H, W, 3), dtype=np.uint8)
+        audio = np.zeros(int(num_frames / 24.0 * 16000), dtype=np.float32)
+
+        # Build tilted synthetic face landmarks (~18 deg head roll) with distinct eye corners.
+        base_lm, nfaces = self._synthetic_landmarks(num_frames, H, W, 150.0)
+        cx, cy = W / 2.0, H / 2.0
+        half = 75.0
+        base_lm[:, 33] = [cx - 0.55 * half, cy - 0.25 * half]
+        base_lm[:, 133] = [cx - 0.20 * half, cy - 0.25 * half]
+        base_lm[:, 362] = [cx + 0.20 * half, cy - 0.25 * half]
+        base_lm[:, 263] = [cx + 0.55 * half, cy - 0.25 * half]
+
+        lm = base_lm.copy()
+        for t in range(num_frames):
+            angle = np.radians(18.0 + 4.0 * np.sin(t / 15.0))
+            c, s = np.cos(angle), np.sin(angle)
+            rel = base_lm[t] - np.array([cx, cy], dtype=np.float32)
+            lm[t, :, 0] = cx + rel[:, 0] * c - rel[:, 1] * s + 12.0 * np.sin(t / 12.0)
+            lm[t, :, 1] = cy + rel[:, 0] * s + rel[:, 1] * c
+
+        self.assertTrue(inference._has_significant_roll(lm))
+        mats, inv_mats, lm_stab, roll_deg = inference._stabilized_similarity_transforms(lm)
+        self.assertEqual(len(mats), num_frames)
+        self.assertEqual(len(inv_mats), num_frames)
+        # Eye line in stabilized crop space should be nearly horizontal (< 2 deg).
+        re = lm_stab[:, inference._EYE_R_LANDMARKS, :].mean(axis=1)
+        le = lm_stab[:, inference._EYE_L_LANDMARKS, :].mean(axis=1)
+        stab_rolls = np.abs(np.degrees(np.arctan2(le[:, 1] - re[:, 1], le[:, 0] - re[:, 0])))
+        self.assertLess(float(stab_rolls.max()), 2.0)
+
+        logs = []
+        models = (None, None, None, None)
+        with mock.patch.object(
+            inference, "detect_landmarks", return_value=(lm.copy(), nfaces.copy())
+        ), mock.patch.object(
+            inference, "detect_landmarks_iter", return_value=(lm.copy(), nfaces.copy())
+        ):
+            out_mem = inference.dub_video(
+                models, frames, audio, steps=2, feather=8, seed=5,
+                overlap=17, harmonize=True, log=logs.append,
+                sample_fn=self._fake_sampler, deroll=True,
+            )
+            writer = _MemoryWriter()
+            written = inference.dub_video_stream(
+                models, _DummyFrameSource(frames, chunk_size=37), audio, writer,
+                steps=2, feather=8, seed=5, overlap=17, harmonize=True,
+                log=lambda *_: None, sample_fn=self._fake_sampler, deroll=True,
+            )
+        self.assertEqual(written, num_frames)
+        self.assertTrue(any("roll-stabilized" in msg for msg in logs))
+        self.assertTrue(np.array_equal(out_mem, writer.result()))
+        # Pixels far outside the face (top-left corner) must stay exact source.
+        self.assertTrue(np.array_equal(out_mem[:, :20, :20], frames[:, :20, :20]))
+
 
 if __name__ == "__main__":
     unittest.main()

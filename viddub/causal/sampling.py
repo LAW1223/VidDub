@@ -104,6 +104,21 @@ def history_chunk(chunk, conditions, start, mode):
     raise ValueError(f"Unknown history mode: {mode}")
 
 
+def _resolve_audio_cfg_schedule(audio_cfg, num_steps):
+    """Normalize scalar or per-step audio CFG into a tuple of length ``num_steps``."""
+    if isinstance(audio_cfg, (list, tuple)):
+        if len(audio_cfg) != num_steps:
+            raise ValueError(
+                f"audio_cfg schedule length ({len(audio_cfg)}) must match denoising steps ({num_steps})"
+            )
+        schedule_values = tuple(float(value) for value in audio_cfg)
+    else:
+        schedule_values = (float(audio_cfg),) * num_steps
+    if any(value < 0 or value != value for value in schedule_values):
+        raise ValueError("audio_cfg must be finite and nonnegative")
+    return schedule_values
+
+
 def rollout(model, shape_reference, conditions, sigmas, *, noise=None,
             use_cache=True, audio_cfg=1.0, grad_chunk=None, grad_step=None,
             gradient_checkpointing=False, trajectory=False, history_mode="full",
@@ -116,10 +131,12 @@ def rollout(model, shape_reference, conditions, sigmas, *, noise=None,
     cache/history. This deliberately implements truncated rollout gradients.
     shape_reference video values are NEVER read; only the clean reference prefix
     (if configured) is consumed. noise has the full [B,C,F,H,W] shape.
+    ``audio_cfg`` may be a nonnegative scalar or a per-step sequence matching
+    ``len(sigmas) - 1`` (for example ``(2.0, 1.4)`` for two-step DMD).
     """
     validate_schedule(sigmas)
-    if audio_cfg < 0:
-        raise ValueError("audio_cfg must be nonnegative")
+    step_cfgs = _resolve_audio_cfg_schedule(audio_cfg, len(sigmas) - 1)
+    any_cfg = any(value != 1.0 for value in step_cfgs)
     if not model.causal:
         if use_cache:
             raise ValueError(
@@ -145,6 +162,7 @@ def rollout(model, shape_reference, conditions, sigmas, *, noise=None,
         stop = grad_step if grad_step is not None else len(sigmas) - 2
         with evaluating(model):
             for step in range(stop + 1):
+                step_cfg = step_cfgs[step]
                 keep_grad = grad_chunk is not None and step == stop
                 with torch.set_grad_enabled(keep_grad):
                     ts = current.new_full(
@@ -161,7 +179,7 @@ def rollout(model, shape_reference, conditions, sigmas, *, noise=None,
                         gradient_checkpointing=gradient_checkpointing,
                         audio_tokens=conditions.get("audio_tokens"),
                     )
-                    if audio_cfg != 1:
+                    if step_cfg != 1.0:
                         pred_null = model(
                             current,
                             ts,
@@ -173,7 +191,7 @@ def rollout(model, shape_reference, conditions, sigmas, *, noise=None,
                             gradient_checkpointing=gradient_checkpointing,
                             audio_tokens=conditions.get("audio_tokens"),
                         )
-                        pred = pred_null + audio_cfg * (pred - pred_null)
+                        pred = pred_null + step_cfg * (pred - pred_null)
                     if keep_grad and grad_step is not None:
                         current = current.float() - sigmas[step] * pred.float()
                     else:
@@ -204,7 +222,7 @@ def rollout(model, shape_reference, conditions, sigmas, *, noise=None,
     if noise.shape != shape_reference.shape:
         raise ValueError("noise shape mismatch")
     cache = HistoryCache(max_video_history_frames=max_video_history_frames) if use_cache else None
-    null_cache = HistoryCache(max_video_history_frames=max_video_history_frames) if use_cache and audio_cfg != 1 else None
+    null_cache = HistoryCache(max_video_history_frames=max_video_history_frames) if use_cache and any_cfg else None
     null = torch.ones(shape_reference.shape[0], device=shape_reference.device, dtype=torch.bool)
     prefix = shape_reference[:, :, :n_ref].detach()
     chunks, records = [prefix], []
@@ -218,17 +236,18 @@ def rollout(model, shape_reference, conditions, sigmas, *, noise=None,
             states = [current.detach().cpu()] if trajectory else None
             stop = grad_step if index == grad_chunk and grad_step is not None else len(sigmas) - 2
             for step in range(stop + 1):
+                step_cfg = step_cfgs[step]
                 keep_grad = index == grad_chunk and step == stop
                 with torch.set_grad_enabled(keep_grad):
                     pred = predict_chunk(model, current, sigmas[step], prefix.detach(), conditions,
                                          start, cache, gradient_checkpointing=gradient_checkpointing,
                                          detach_history=True)
-                    if audio_cfg != 1:
+                    if step_cfg != 1.0:
                         pred_null = predict_chunk(model, current, sigmas[step], prefix.detach(), conditions,
                                                   start, null_cache, null,
                                                   gradient_checkpointing=gradient_checkpointing,
                                                   detach_history=True)
-                        pred = pred_null + audio_cfg * (pred - pred_null)
+                        pred = pred_null + step_cfg * (pred - pred_null)
                     if keep_grad and grad_step is not None:
                         current = current.float() - sigmas[step] * pred.float()
                     else:
